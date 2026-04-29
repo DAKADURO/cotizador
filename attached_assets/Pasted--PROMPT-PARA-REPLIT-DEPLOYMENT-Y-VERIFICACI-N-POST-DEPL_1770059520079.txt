@@ -1,0 +1,207 @@
+# PROMPT PARA REPLIT: DEPLOYMENT Y VERIFICACIÓN POST-DEPLOY
+
+## Contexto
+
+Todas las correcciones críticas han sido aplicadas:
+- ✅ Fallbacks de API key en todos los archivos
+- ✅ Pool de BD robusto con error handling
+- ✅ Manejadores de excepciones globales
+- ✅ Validador de entorno
+- ✅ Build exitoso
+
+**La aplicación está lista para publicar.**
+
+---
+
+## PASO 1: EJECUTAR DEPLOYMENT
+
+Publica la aplicación a producción.
+
+---
+
+## PASO 2: VERIFICACIÓN POST-DEPLOYMENT
+
+Inmediatamente después del deploy, ejecuta estas verificaciones:
+
+### 2.1 Health Check
+
+```bash
+curl -s https://[URL-DE-LA-APP]/api/health | head -100
+```
+
+**Resultado esperado:**
+```json
+{
+  "status": "ok",
+  "timestamp": "...",
+  "checks": {
+    "database": { "status": "ok" }
+  }
+}
+```
+
+**Si falla:** Revisar logs de la consola para ver el error.
+
+---
+
+### 2.2 Verificar Ping
+
+```bash
+curl -s https://[URL-DE-LA-APP]/api/ping
+```
+
+**Resultado esperado:**
+```
+pong
+```
+
+---
+
+### 2.3 Verificar que el Frontend Carga
+
+Abrir en navegador:
+```
+https://[URL-DE-LA-APP]/
+```
+
+**Verificar:**
+- [ ] La página de login carga correctamente
+- [ ] No hay errores en la consola del navegador (F12 → Console)
+- [ ] Los estilos se ven correctamente
+
+---
+
+### 2.4 Verificar Autenticación
+
+Intentar login con credenciales de prueba:
+- Si funciona → ✅ Base de datos conectada
+- Si falla con "Error de conexión" → ❌ Problema de BD
+- Si falla con "Credenciales incorrectas" → ✅ BD funciona (solo credenciales mal)
+
+---
+
+### 2.5 Verificar Chat con IA (si hay sesión activa)
+
+Enviar mensaje de prueba al asistente:
+```
+"¿Qué diámetros de tubería tienen disponibles?"
+```
+
+**Verificar:**
+- [ ] Responde sin error → ✅ OpenAI API key funciona
+- [ ] Error "API key" → ❌ Revisar configuración de OPENAI_API_KEY
+
+---
+
+### 2.6 Verificar Logs del Servidor
+
+En la consola de Replit, después del deploy, verificar que aparece:
+
+```
+✅ Variables de entorno validadas
+✅ Conexión a base de datos verificada
+serving on port 5000
+```
+
+**No debe aparecer:**
+- ❌ `UNCAUGHT EXCEPTION`
+- ❌ `UNHANDLED REJECTION`
+- ❌ `Error connecting to database`
+- ❌ `Cannot find module`
+
+---
+
+## PASO 3: REPORTE DE ESTADO
+
+Después de las verificaciones, reporta el estado:
+
+### Si todo funciona:
+
+```
+✅ DEPLOYMENT EXITOSO
+
+Verificaciones completadas:
+- [x] Health check: OK
+- [x] Ping: OK
+- [x] Frontend carga: OK
+- [x] Login funciona: OK
+- [x] Chat IA responde: OK
+- [x] Sin errores en logs: OK
+
+La aplicación está funcionando correctamente en producción.
+```
+
+### Si algo falla:
+
+```
+⚠️ DEPLOYMENT CON PROBLEMAS
+
+Verificaciones:
+- [x] Health check: OK/FAIL
+- [x] Ping: OK/FAIL
+- [ ] Frontend carga: OK/FAIL
+- [ ] Login funciona: OK/FAIL
+- [ ] Chat IA responde: OK/FAIL
+
+Error encontrado:
+[Copiar el mensaje de error exacto]
+
+Logs relevantes:
+[Copiar las últimas líneas de error del log]
+```
+
+---
+
+## PASO 4: MONITOREO INICIAL (Primeros 10 minutos)
+
+Durante los primeros 10 minutos después del deploy:
+
+1. **Mantener la consola de logs abierta**
+2. **Hacer 2-3 operaciones de prueba:**
+   - Login/logout
+   - Calcular sizing
+   - Enviar mensaje al chat
+3. **Verificar que no aparecen errores nuevos**
+
+---
+
+## CHECKLIST FINAL
+
+```
+DEPLOYMENT
+[ ] Aplicación publicada exitosamente
+[ ] URL de producción accesible
+
+VERIFICACIONES BÁSICAS
+[ ] /api/health responde OK
+[ ] /api/ping responde "pong"
+[ ] Frontend carga sin errores
+
+VERIFICACIONES FUNCIONALES
+[ ] Login funciona
+[ ] Dashboard carga después de login
+[ ] Chat responde (si aplica)
+
+LOGS
+[ ] Sin excepciones no manejadas
+[ ] Sin errores de conexión a BD
+[ ] Sin errores de API key
+
+MONITOREO
+[ ] 10 minutos sin errores nuevos
+```
+
+---
+
+## EN CASO DE ROLLBACK NECESARIO
+
+Si hay errores críticos después del deploy:
+
+1. **No entrar en pánico**
+2. **Capturar el error exacto** (screenshot o copiar texto)
+3. **Reportar el error** para análisis
+4. **Revertir si es necesario** usando el historial de versiones de Replit
+
+---
+
+## Procede con el deployment y reporta los resultados de las verificaciones.

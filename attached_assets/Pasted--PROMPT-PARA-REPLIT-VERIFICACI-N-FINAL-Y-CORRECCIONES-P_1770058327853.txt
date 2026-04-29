@@ -1,0 +1,218 @@
+# PROMPT PARA REPLIT: VERIFICACIÓN FINAL Y CORRECCIONES PENDIENTES
+
+## Contexto
+
+Se aplicaron mejoras de robustez (env-validator, error-handler, pre-deploy-check), pero hay **2 correcciones críticas** que no fueron mencionadas y podrían causar fallas de deployment.
+
+**ANTES DE PUBLICAR**, verifica y corrige lo siguiente:
+
+---
+
+## 🔴 VERIFICACIÓN CRÍTICA 1: server/vite.ts
+
+### Verificar línea 34
+
+**Si dice esto, está MAL (Express 5 incompatible):**
+```typescript
+app.use("/{*path}", async (req, res, next) => {
+```
+
+**Debe decir esto (CORRECTO):**
+```typescript
+app.use("*", async (req, res, next) => {
+```
+
+### Por qué es crítico
+El patrón `/{*path}` funcionaba en Express 4 pero **NO funciona en Express 5.0.1** (que es la versión instalada según package.json). Esto causa que el servidor crashee inmediatamente al iniciar en producción.
+
+### Acción requerida
+Si no está corregido, cambiar `"/{*path}"` por `"*"` en la línea 34.
+
+---
+
+## 🔴 VERIFICACIÓN CRÍTICA 2: Fallbacks de API Key en Clientes OpenAI
+
+El env-validator aplica fallbacks a `process.env`, pero los clientes OpenAI se instancian **al cargar el módulo**, posiblemente ANTES de que el validador ejecute.
+
+### Verificar estos 4 archivos:
+
+#### 1. server/services/llm/chat.ts (líneas 12-15)
+
+**Si dice esto, está MAL:**
+```typescript
+const openai = new OpenAI({
+  apiKey: process.env.AI_INTEGRATIONS_OPENAI_API_KEY,
+  baseURL: process.env.AI_INTEGRATIONS_OPENAI_BASE_URL,
+});
+```
+
+**Debe decir esto (CORRECTO):**
+```typescript
+const openai = new OpenAI({
+  apiKey: process.env.AI_INTEGRATIONS_OPENAI_API_KEY || process.env.OPENAI_API_KEY,
+  baseURL: process.env.AI_INTEGRATIONS_OPENAI_BASE_URL,
+});
+```
+
+#### 2. server/replit_integrations/chat/routes.ts (líneas 6-7)
+
+**Debe tener el fallback:**
+```typescript
+apiKey: process.env.AI_INTEGRATIONS_OPENAI_API_KEY || process.env.OPENAI_API_KEY,
+```
+
+#### 3. server/replit_integrations/audio/client.ts (líneas 10-11)
+
+**Debe tener el fallback:**
+```typescript
+apiKey: process.env.AI_INTEGRATIONS_OPENAI_API_KEY || process.env.OPENAI_API_KEY,
+```
+
+#### 4. server/replit_integrations/image/client.ts (líneas 6-7)
+
+**Debe tener el fallback:**
+```typescript
+apiKey: process.env.AI_INTEGRATIONS_OPENAI_API_KEY || process.env.OPENAI_API_KEY,
+```
+
+### Por qué es crítico
+Si solo `OPENAI_API_KEY` está configurada (sin `AI_INTEGRATIONS_OPENAI_API_KEY`), el cliente OpenAI se inicializa con `undefined` y todas las llamadas a la API fallan.
+
+---
+
+## 🟡 VERIFICACIÓN IMPORTANTE 3: server/db.ts
+
+### Verificar configuración del pool
+
+**Configuración robusta recomendada:**
+```typescript
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  max: 10,                        // Máximo conexiones
+  idleTimeoutMillis: 30000,       // Cerrar idle después de 30s
+  connectionTimeoutMillis: 5000,  // Timeout de conexión
+});
+
+// Manejar errores del pool (evita crashes silenciosos)
+pool.on('error', (err) => {
+  console.error('❌ Error inesperado en pool de BD:', err);
+});
+```
+
+### Por qué es importante
+Sin límites de conexiones y manejo de errores, el pool puede:
+- Agotar conexiones disponibles
+- Crashear silenciosamente sin logs
+
+---
+
+## 🟡 VERIFICACIÓN IMPORTANTE 4: Orden de inicialización
+
+### Verificar que env-validator se ejecute PRIMERO
+
+En `server/index.ts`, el validador de entorno debe ejecutarse **antes** de importar módulos que usen variables de entorno.
+
+**Patrón correcto:**
+```typescript
+// PRIMERO: Validar entorno
+import { validateEnvironment, applyFallbacks } from './utils/env-validator';
+applyFallbacks(); // Aplicar fallbacks ANTES de otros imports
+
+// DESPUÉS: Importar módulos que usan env vars
+import { registerRoutes } from "./routes";
+// ... resto de imports
+```
+
+**Si no es posible reordenar imports**, entonces los fallbacks DEBEN estar directamente en cada archivo que crea clientes OpenAI (como se indica en Verificación 2).
+
+---
+
+## 🟢 VERIFICACIÓN ADICIONAL 5: Consistencia de error handling
+
+### Verificar que las rutas async usen el error handler
+
+Las rutas con `async` deben estar envueltas para capturar errores:
+
+**Opción A: Try-catch en cada ruta (actual)**
+```typescript
+router.post('/sizing', authMiddleware, async (req, res) => {
+  try {
+    // ... código
+  } catch (error) {
+    console.error('Error:', error);
+    res.status(500).json({ error: 'Error interno' });
+  }
+});
+```
+
+**Opción B: Wrapper asyncHandler (más robusto)**
+```typescript
+// En server/utils/error-handler.ts agregar:
+export function asyncHandler(fn: Function) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    Promise.resolve(fn(req, res, next)).catch(next);
+  };
+}
+
+// Uso en rutas:
+router.post('/sizing', authMiddleware, asyncHandler(async (req, res) => {
+  // ... código (sin try-catch, los errores se propagan al error handler global)
+}));
+```
+
+---
+
+## ✅ CHECKLIST DE VERIFICACIÓN
+
+Antes de publicar, confirma que TODOS estos puntos están correctos:
+
+```
+[ ] 1. server/vite.ts línea 34 usa "*" (NO "/{*path}")
+[ ] 2. server/services/llm/chat.ts tiene fallback de API key
+[ ] 3. server/replit_integrations/chat/routes.ts tiene fallback
+[ ] 4. server/replit_integrations/audio/client.ts tiene fallback
+[ ] 5. server/replit_integrations/image/client.ts tiene fallback
+[ ] 6. server/db.ts tiene pool.on('error', ...)
+[ ] 7. env-validator se ejecuta antes de otros módulos O los fallbacks están inline
+[ ] 8. npm run build completa sin errores
+[ ] 9. npm run start muestra "serving on port 5000" sin errores
+```
+
+---
+
+## 🚀 COMANDO DE VERIFICACIÓN RÁPIDA
+
+Ejecuta esto para verificar los patrones críticos:
+
+```bash
+echo "=== Verificando patrones críticos ===" && \
+echo "1. vite.ts (debe mostrar '*', NO '/{*path}'):" && \
+grep -n "app.use.*path" server/vite.ts && \
+echo "" && \
+echo "2. Fallbacks de API key (debe mostrar || process.env.OPENAI):" && \
+grep -rn "AI_INTEGRATIONS_OPENAI_API_KEY" server/ --include="*.ts" | grep -v node_modules
+```
+
+---
+
+## 📋 RESUMEN DE ACCIONES
+
+| Archivo | Verificar/Corregir |
+|---------|-------------------|
+| `server/vite.ts:34` | `"/{*path}"` → `"*"` |
+| `server/services/llm/chat.ts` | Agregar `\|\| process.env.OPENAI_API_KEY` |
+| `server/replit_integrations/chat/routes.ts` | Agregar fallback |
+| `server/replit_integrations/audio/client.ts` | Agregar fallback |
+| `server/replit_integrations/image/client.ts` | Agregar fallback |
+| `server/db.ts` | Agregar `pool.on('error', ...)` |
+
+---
+
+## Después de verificar/corregir
+
+1. Ejecuta `npm run build`
+2. Ejecuta `npm run start`
+3. Verifica que no hay errores en consola
+4. Procede con el deploy
+
+¿Están todos los puntos del checklist correctos?

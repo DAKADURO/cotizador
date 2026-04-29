@@ -1,0 +1,252 @@
+# PROMPT PARA REPLIT AGENT - AIRpipe Sistema B2B
+
+## CONTEXTO DEL PROYECTO
+
+Eres el desarrollador principal del sistema **AIRpipe - Sistema de Cotizaciones B2B**. Es una aplicación web para distribuidores de productos de tuberías industriales que permite crear cotizaciones, gestionar clientes y realizar órdenes de compra.
+
+**Stack Tecnológico:**
+- Frontend: React + TypeScript + Tailwind CSS + Shadcn/UI
+- Backend: Node.js + Express
+- Base de Datos: PostgreSQL
+- Autenticación: JWT + bcrypt
+
+---
+
+## TAREAS A EJECUTAR
+
+### 🔴 PRIORIDAD ALTA - Páginas con Error 404
+
+#### 1. IMPLEMENTAR PÁGINA `/usuarios`
+
+Crear el módulo completo de gestión de usuarios con las siguientes características:
+
+```
+Ruta: /usuarios
+Componente: src/pages/Usuarios.tsx (o similar según estructura)
+```
+
+**Funcionalidades requeridas:**
+- Tabla de usuarios con columnas: Nombre, Email, Empresa, Rol, Estado, Fecha Registro, Acciones
+- Filtros por: Rol (Todos, Superadmin, Admin, Distribuidor, Asociado) y Estado (Activo, Inactivo, Pendiente)
+- Buscador por nombre o email
+- Botón "+ Nuevo Usuario" que abre modal con formulario
+- Acciones por fila: Ver, Editar, Activar/Desactivar, Eliminar
+- Paginación
+
+**Roles del sistema (matriz de permisos):**
+```
+| Permiso                    | Superadmin | Admin | Distribuidor | Asociado |
+|----------------------------|------------|-------|--------------|----------|
+| Gestionar usuarios         | ✅         | ✅    | ❌           | ❌       |
+| Aprobar solicitudes        | ✅         | ✅    | ❌           | ❌       |
+| Ver todos los distribuidores| ✅        | ✅    | ❌           | ❌       |
+| Crear cotizaciones         | ✅         | ✅    | ✅           | ✅       |
+| Ver precios de costo       | ✅         | ✅    | ✅           | ❌       |
+| Gestionar clientes propios | ✅         | ✅    | ✅           | ✅       |
+| Acceso a respaldos         | ✅         | ❌    | ❌           | ❌       |
+```
+
+**Modelo de base de datos para usuarios (si no existe, crear migración):**
+```sql
+-- Verificar/crear tabla usuarios
+CREATE TABLE IF NOT EXISTS usuarios (
+  id SERIAL PRIMARY KEY,
+  email VARCHAR(255) UNIQUE NOT NULL,
+  password_hash VARCHAR(255) NOT NULL,
+  nombre VARCHAR(100) NOT NULL,
+  empresa VARCHAR(150),
+  rol VARCHAR(20) DEFAULT 'asociado' CHECK (rol IN ('superadmin', 'admin', 'distribuidor', 'asociado')),
+  nivel_distribuidor VARCHAR(20) DEFAULT NULL CHECK (nivel_distribuidor IN ('bronce', 'plata', 'oro', 'platino', 'partner')),
+  estado VARCHAR(20) DEFAULT 'pendiente' CHECK (estado IN ('activo', 'inactivo', 'pendiente')),
+  telefono VARCHAR(20),
+  direccion TEXT,
+  ciudad VARCHAR(100),
+  estado_geografico VARCHAR(100),
+  pais VARCHAR(100) DEFAULT 'México',
+  logo_url TEXT,
+  two_factor_enabled BOOLEAN DEFAULT FALSE,
+  two_factor_secret VARCHAR(255),
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+```
+
+---
+
+#### 2. IMPLEMENTAR PÁGINA `/respaldos`
+
+Crear el módulo de respaldos de base de datos (solo accesible para Superadmin):
+
+```
+Ruta: /respaldos
+Componente: src/pages/Respaldos.tsx
+```
+
+**Funcionalidades requeridas:**
+- Botón "Crear Respaldo Ahora" que genera backup de PostgreSQL
+- Lista de respaldos existentes con: Fecha, Tamaño, Estado, Acciones (Descargar, Eliminar)
+- Configuración de respaldos automáticos (diario/semanal)
+- Indicador de último respaldo exitoso
+- Proteger ruta: solo rol 'superadmin' puede acceder
+
+---
+
+#### 3. IMPLEMENTAR PÁGINA `/solicitar-acceso` (Pública)
+
+Crear formulario público para que nuevos prospectos soliciten acceso:
+
+```
+Ruta: /solicitar-acceso (NO requiere autenticación)
+Componente: src/pages/SolicitarAcceso.tsx
+```
+
+**Campos del formulario:**
+- Nombre completo *
+- Email corporativo *
+- Teléfono *
+- Nombre de la empresa *
+- RFC de la empresa
+- Dirección completa
+- Ciudad, Estado, País
+- Tipo de negocio (dropdown): Ferretería, Construcción, Industrial, Distribuidor, Otro
+- ¿Cómo nos conociste? (dropdown): Google, Referido, Redes Sociales, Evento, Otro
+- Comentarios adicionales (textarea)
+- Checkbox: Acepto términos y condiciones *
+
+**Flujo:**
+1. Usuario llena formulario
+2. Se guarda en tabla `solicitudes_acceso` con estado 'pendiente'
+3. Se envía email de confirmación al solicitante
+4. Se notifica a admins de nueva solicitud
+5. Mostrar página de éxito: "Tu solicitud ha sido recibida. Te contactaremos en 24-48 horas."
+
+**Modelo de base de datos:**
+```sql
+CREATE TABLE IF NOT EXISTS solicitudes_acceso (
+  id SERIAL PRIMARY KEY,
+  nombre VARCHAR(100) NOT NULL,
+  email VARCHAR(255) UNIQUE NOT NULL,
+  telefono VARCHAR(20) NOT NULL,
+  empresa VARCHAR(150) NOT NULL,
+  rfc VARCHAR(13),
+  direccion TEXT,
+  ciudad VARCHAR(100),
+  estado VARCHAR(100),
+  pais VARCHAR(100) DEFAULT 'México',
+  tipo_negocio VARCHAR(50),
+  como_conocio VARCHAR(50),
+  comentarios TEXT,
+  estado_solicitud VARCHAR(20) DEFAULT 'pendiente' CHECK (estado_solicitud IN ('pendiente', 'aprobada', 'rechazada')),
+  revisado_por INTEGER REFERENCES usuarios(id),
+  fecha_revision TIMESTAMP,
+  notas_revision TEXT,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+```
+
+---
+
+### 🟡 PRIORIDAD MEDIA - Mejoras de Funcionalidad
+
+#### 4. IMPLEMENTAR NIVELES DE DISTRIBUIDOR
+
+Modificar el cálculo de descuentos para que sea dinámico según el nivel:
+
+```
+| Nivel     | Descuento Base | Descripción              |
+|-----------|----------------|--------------------------|
+| Asociado  | 30%            | Cliente final registrado |
+| Bronce    | 50%            | Distribuidor nuevo       |
+| Plata     | 55%            | +6 meses, buen volumen   |
+| Oro       | 58%            | +1 año, alto volumen     |
+| Platino   | 60%            | +2 años, muy alto volumen|
+| Partner   | 65%            | Alianza estratégica      |
+```
+
+**Archivos a modificar:**
+- Lógica de cálculo de precios en productos
+- Mostrar nivel del usuario en Mi Perfil
+- Permitir a Admin cambiar nivel de distribuidor
+
+---
+
+#### 5. AGREGAR BANDEJA DE SOLICITUDES PENDIENTES
+
+En la página `/usuarios`, agregar pestaña o sección para:
+- Ver solicitudes de acceso pendientes
+- Botones: Aprobar (crea usuario) / Rechazar (con motivo)
+- Al aprobar: crear usuario con rol 'asociado' o 'distribuidor' según criterio
+- Enviar email automático con credenciales temporales
+
+---
+
+#### 6. IMPLEMENTAR SISTEMA DE NOTIFICACIONES
+
+Crear componente de notificaciones en el header:
+- Icono de campana con badge de contador
+- Dropdown con últimas notificaciones
+- Tipos: Nueva solicitud, Cotización enviada, Orden recibida, etc.
+- Marcar como leídas
+
+---
+
+### 🟢 PRIORIDAD BAJA - UX/UI
+
+#### 7. AGREGAR TOUR GUIADO PARA NUEVOS USUARIOS
+
+Implementar onboarding con librería como `react-joyride`:
+- Paso 1: Bienvenida y explicación general
+- Paso 2: Mostrar catálogo de productos
+- Paso 3: Crear primera cotización
+- Paso 4: Gestionar clientes
+- Paso 5: Configurar perfil
+
+---
+
+## INSTRUCCIONES DE IMPLEMENTACIÓN
+
+1. **Orden de ejecución:** Seguir el orden de prioridades (Alta → Media → Baja)
+
+2. **Antes de cada tarea:**
+   - Revisar estructura actual del proyecto
+   - Identificar archivos relacionados
+   - Verificar si existen componentes reutilizables
+
+3. **Durante la implementación:**
+   - Mantener consistencia con el diseño actual (tema oscuro, Tailwind, Shadcn)
+   - Usar los mismos patrones de código existentes
+   - Agregar validaciones en formularios
+   - Manejar estados de carga y error
+
+4. **Después de cada tarea:**
+   - Verificar que no hay errores en consola
+   - Probar flujo completo de la funcionalidad
+   - Actualizar rutas en el router si es necesario
+
+5. **Agregar las rutas al router principal:**
+```tsx
+// Agregar estas rutas al archivo de rutas (probablemente App.tsx o routes.tsx)
+<Route path="/usuarios" element={<ProtectedRoute roles={['superadmin', 'admin']}><Usuarios /></ProtectedRoute>} />
+<Route path="/respaldos" element={<ProtectedRoute roles={['superadmin']}><Respaldos /></ProtectedRoute>} />
+<Route path="/solicitar-acceso" element={<SolicitarAcceso />} />
+```
+
+---
+
+## VERIFICACIÓN FINAL
+
+Al terminar, confirmar que:
+- [ ] `/usuarios` carga correctamente y muestra tabla de usuarios
+- [ ] `/respaldos` carga correctamente (solo para superadmin)
+- [ ] `/solicitar-acceso` es accesible sin login y el formulario funciona
+- [ ] Los niveles de distribuidor calculan descuentos correctamente
+- [ ] No hay errores 404 en el menú de navegación
+- [ ] Todas las migraciones de BD se ejecutaron sin errores
+
+---
+
+## NOTAS ADICIONALES
+
+- El usuario de prueba actual es: `almacen@airpipe.com.mx` con contraseña `AirPipe2026!`
+- Mantener compatibilidad con los datos existentes en la base de datos
+- No eliminar funcionalidades que ya están operando correctamente

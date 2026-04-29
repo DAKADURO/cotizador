@@ -1,0 +1,1172 @@
+Prompt para Replit Agent - Sistema de Cotizaciones AIRpipe V2.0
+# VERSIÓN COMPLETA CON SEGURIDAD, ROLES Y PROGRAMA DE INCENTIVOS
+
+---
+
+## Descripción del Proyecto
+
+Crear una aplicación web **Sistema de Cotizaciones B2B para AIRpipe** - una empresa que vende sistemas de tubería de aluminio para aire comprimido.
+
+**Propósito**: Los distribuidores de AIRpipe usarán esta app para:
+1. Generar cotizaciones PDF profesionales para sus clientes finales (B2C)
+2. Crear órdenes de compra para AIRpipe (B2B)
+3. Gestionar su cartera de clientes
+4. Registrar proyectos/leads para protección de territorio
+5. Controlar sus márgenes de ganancia
+6. Acceder a descuentos escalonados y rebates
+
+---
+
+## Stack Tecnológico Requerido
+
+- **Frontend**: React + TypeScript + Tailwind CSS
+- **Backend**: Node.js con Express
+- **Base de Datos**: PostgreSQL (usar Replit Database o Neon)
+- **Autenticación**: Email OTP + WhatsApp Business API
+- **Generación PDF**: @react-pdf/renderer o jsPDF
+- **ORM**: Prisma
+- **Excel**: ExcelJS (import/export)
+- **WhatsApp**: WhatsApp Business Cloud API
+
+---
+
+## 1. SISTEMA DE ROLES (RBAC)
+
+### Roles Definidos:
+
+| Rol | Código | Descripción | Descuento Base |
+|-----|--------|-------------|----------------|
+| **Super Admin** | `superadmin` | Administrador principal (jesus@airpipe.com.mx) | N/A |
+| **Administración** | `admin` | Gestión de usuarios y operaciones | N/A |
+| **Soporte** | `support` | Soporte técnico y atención a distribuidores | N/A |
+| **Distribuidor VIP** | `distributor_vip` | Distribuidor con descuento personalizable | 30% - 50% (configurable) |
+| **Distribuidor** | `distributor` | Distribuidor estándar | 30% fijo |
+
+### Permisos por Rol:
+
+```javascript
+const PERMISSIONS = {
+  superadmin: [
+    // Gestión de usuarios
+    'users.create', 'users.read', 'users.update', 'users.delete',
+    'users.approve', 'users.assign_role', 'users.set_vip_discount',
+    // Productos
+    'products.create', 'products.read', 'products.update', 'products.delete',
+    'products.import', 'products.export', 'prices.update',
+    // Visualización global
+    'quotes.read_all', 'orders.read_all', 'projects.read_all',
+    // Sistema
+    'audit.read', 'settings.manage', 'reports.view_all', 'rebates.manage',
+  ],
+  admin: [
+    'users.read', 'users.activate', 'users.deactivate',
+    'products.read', 'products.export',
+    'quotes.read_all', 'orders.read_all', 'projects.read_all',
+    'reports.view_all',
+  ],
+  support: [
+    'users.read', 'products.read',
+    'quotes.read_all', 'orders.read_all', 'projects.read_all',
+    'support.respond',
+  ],
+  distributor_vip: [
+    'products.read',
+    'quotes.create', 'quotes.read_own', 'quotes.update_own', 'quotes.delete_own',
+    'orders.create', 'orders.read_own',
+    'customers.create', 'customers.read_own', 'customers.update_own',
+    'projects.create', 'projects.read_own', 'projects.update_own',
+    'profile.update', 'rebates.view_own',
+  ],
+  distributor: [
+    'products.read',
+    'quotes.create', 'quotes.read_own', 'quotes.update_own', 'quotes.delete_own',
+    'orders.create', 'orders.read_own',
+    'customers.create', 'customers.read_own', 'customers.update_own',
+    'projects.create', 'projects.read_own', 'projects.update_own',
+    'profile.update', 'rebates.view_own',
+  ],
+};
+```
+
+---
+
+## 2. SISTEMA DE DESCUENTOS ESCALONADOS (MUY IMPORTANTE)
+
+### Estructura de Descuentos para Distribuidores
+
+El sistema utiliza **descuentos escalonados** en lugar del 50% fijo anterior:
+
+| Concepto | Descuento | Condición |
+|----------|-----------|-----------|
+| **Descuento Base** | 30% | Todos los distribuidores |
+| **Bonus Primer Registro** | +5% | El distribuidor que registró el proyecto primero |
+| **Bonus Prepago** | +10% | Pago antes del envío |
+| **Descuento VIP** | Variable | Configurable por SuperAdmin (30%-50%) |
+
+### Fórmulas de Precio
+
+```javascript
+// PRECIO BASE DISTRIBUIDOR (30% descuento)
+const baseDiscountPercent = 30;
+const baseCostPrice = listPrice * (1 - baseDiscountPercent / 100);
+// Ejemplo: $1000 lista × 0.70 = $700 costo base
+
+// CON BONUS PRIMER REGISTRO (+5% = 35% total)
+const withProjectBonus = listPrice * (1 - 35 / 100);
+// Ejemplo: $1000 lista × 0.65 = $650
+
+// CON PREPAGO (+10% = 40% total, o 45% si tiene proyecto)
+const withPrepaymentOnly = listPrice * (1 - 40 / 100);  // $600
+const withProjectAndPrepay = listPrice * (1 - 45 / 100); // $550
+
+// DISTRIBUIDOR VIP (descuento personalizado)
+const vipDiscountPercent = user.vip_discount_percent; // Configurado por SuperAdmin
+const vipCostPrice = listPrice * (1 - vipDiscountPercent / 100);
+```
+
+### Cálculo de Descuento Final
+
+```javascript
+function calculateDistributorDiscount(user, order, project = null) {
+  let totalDiscount = 0;
+
+  // 1. Descuento base
+  if (user.role === 'distributor_vip') {
+    totalDiscount = user.vip_discount_percent; // Ej: 35%, 40%, etc.
+  } else {
+    totalDiscount = 30; // Base para distribuidor normal
+  }
+
+  // 2. Bonus por ser primer registrante del proyecto
+  if (project && project.registered_by === user.id) {
+    totalDiscount += 5;
+  }
+
+  // 3. Bonus por prepago
+  if (order.payment_type === 'prepaid') {
+    totalDiscount += 10;
+  }
+
+  // Máximo 50% de descuento (ajustar según política)
+  return Math.min(totalDiscount, 50);
+}
+```
+
+### Reglas de Margen al Vender
+
+- El distribuidor puede aplicar un margen entre **10% y 100%** sobre su costo
+- El costo varía según los descuentos aplicables
+
+```javascript
+// Ejemplo práctico:
+// Producto: Precio Lista = $1,000 USD
+// Distribuidor con proyecto registrado + prepago = 45% descuento
+// Costo = $1,000 × 0.55 = $550 USD
+// Con margen 30%: Precio Venta = $550 × 1.30 = $715 USD
+```
+
+---
+
+## 3. SISTEMA DE REGISTRO DE PROYECTOS (LEADS)
+
+### Concepto
+
+Los distribuidores pueden **registrar proyectos/oportunidades** antes de cotizar. Esto les da:
+- Protección de 90 días sobre ese cliente/proyecto
+- +5% de descuento adicional
+- Exclusividad temporal
+
+### Tabla: `projects` (Proyectos/Leads)
+
+```sql
+id: UUID PRIMARY KEY
+project_number: VARCHAR(20) UNIQUE NOT NULL    -- "PROY-2026-00001"
+distributor_id: UUID REFERENCES users(id)       -- Quién lo registró
+customer_name: VARCHAR(255) NOT NULL            -- Nombre del cliente/empresa
+customer_contact: VARCHAR(255)                  -- Contacto principal
+customer_email: VARCHAR(255)
+customer_phone: VARCHAR(50) NOT NULL            -- Obligatorio
+customer_address: TEXT
+city: VARCHAR(100)
+state: VARCHAR(100)
+project_description: TEXT NOT NULL              -- Descripción del proyecto
+estimated_value_usd: DECIMAL(12,2)              -- Valor estimado
+status: ENUM('active', 'quoted', 'won', 'lost', 'expired') DEFAULT 'active'
+protection_expires_at: DATE NOT NULL            -- Fecha inicial + 90 días
+last_update_at: TIMESTAMP DEFAULT NOW()         -- Última actualización
+next_update_required_at: DATE                   -- Debe actualizar cada 30 días
+notes: TEXT
+created_at: TIMESTAMP DEFAULT NOW()
+```
+
+### Tabla: `project_updates` (Actualizaciones de Proyecto)
+
+```sql
+id: UUID PRIMARY KEY
+project_id: UUID REFERENCES projects(id)
+update_type: ENUM('status_change', 'activity', 'quote_sent', 'renewal')
+description: TEXT NOT NULL
+created_at: TIMESTAMP DEFAULT NOW()
+```
+
+### Reglas del Sistema de Proyectos
+
+```javascript
+// Regla 1: Protección de 90 días
+const PROTECTION_DAYS = 90;
+
+// Regla 2: Actualización obligatoria cada 30 días
+const UPDATE_REQUIRED_DAYS = 30;
+
+// Regla 3: Si no actualiza, pierde protección
+async function checkProjectExpiration(project) {
+  const today = new Date();
+
+  // ¿Pasaron 30 días sin actualización?
+  if (project.next_update_required_at < today) {
+    await db.projects.update({
+      where: { id: project.id },
+      data: { status: 'expired' }
+    });
+
+    // Notificar al distribuidor
+    await sendNotification({
+      to: project.distributor.email,
+      subject: 'Tu proyecto ha expirado por falta de actualización',
+      message: `El proyecto ${project.project_number} perdió protección por no actualizarse.`
+    });
+  }
+}
+
+// Regla 4: Verificar duplicados al registrar
+async function canRegisterProject(customerPhone, customerEmail) {
+  const existing = await db.projects.findFirst({
+    where: {
+      OR: [
+        { customer_phone: customerPhone },
+        { customer_email: customerEmail }
+      ],
+      status: { in: ['active', 'quoted'] },
+      protection_expires_at: { gt: new Date() }
+    }
+  });
+
+  if (existing) {
+    return {
+      allowed: false,
+      message: `Este cliente ya está registrado por otro distribuidor hasta ${existing.protection_expires_at}`,
+      registered_by: existing.distributor_id
+    };
+  }
+
+  return { allowed: true };
+}
+```
+
+### Flujo de Registro de Proyecto
+
+```
+1. Distribuidor llena formulario de proyecto
+   ├── Nombre del cliente
+   ├── Teléfono (obligatorio - se usa para verificar duplicados)
+   ├── Email
+   ├── Descripción del proyecto
+   └── Valor estimado
+
+2. Sistema verifica si el cliente ya está registrado
+   ├── SI existe → Muestra mensaje: "Cliente ya registrado por [X] hasta [fecha]"
+   └── NO existe → Continúa
+
+3. Sistema crea el proyecto
+   ├── Asigna número: PROY-2026-XXXXX
+   ├── Protección: 90 días desde hoy
+   └── Próxima actualización requerida: 30 días desde hoy
+
+4. Distribuidor recibe +5% de descuento en cotizaciones para este cliente
+```
+
+---
+
+## 4. SISTEMA DE REBATES TRIMESTRALES
+
+### Concepto
+
+Los distribuidores que mantengan un volumen mínimo de compras reciben un **rebate del 10%** al final de cada trimestre.
+
+### Tabla: `rebate_periods` (Períodos de Rebate)
+
+```sql
+id: UUID PRIMARY KEY
+quarter: INTEGER NOT NULL           -- 1, 2, 3, 4
+year: INTEGER NOT NULL
+start_date: DATE NOT NULL
+end_date: DATE NOT NULL
+status: ENUM('open', 'calculating', 'closed', 'paid') DEFAULT 'open'
+created_at: TIMESTAMP DEFAULT NOW()
+```
+
+### Tabla: `rebate_records` (Registros de Rebate por Distribuidor)
+
+```sql
+id: UUID PRIMARY KEY
+rebate_period_id: UUID REFERENCES rebate_periods(id)
+distributor_id: UUID REFERENCES users(id)
+month1_purchases: DECIMAL(12,2) DEFAULT 0     -- Compras mes 1
+month2_purchases: DECIMAL(12,2) DEFAULT 0     -- Compras mes 2
+month3_purchases: DECIMAL(12,2) DEFAULT 0     -- Compras mes 3
+total_purchases: DECIMAL(12,2) DEFAULT 0      -- Total trimestre
+monthly_minimum: DECIMAL(12,2) DEFAULT 10000  -- Mínimo requerido ($10,000 USD)
+qualifies: BOOLEAN DEFAULT false              -- ¿Cumple requisitos?
+rebate_percent: DECIMAL(5,2) DEFAULT 10       -- Porcentaje de rebate
+rebate_amount: DECIMAL(12,2) DEFAULT 0        -- Monto del rebate
+payment_status: ENUM('pending', 'processing', 'paid') DEFAULT 'pending'
+payment_method: VARCHAR(50)                   -- 'credit_note' o 'deposit'
+paid_at: TIMESTAMP
+notes: TEXT
+created_at: TIMESTAMP DEFAULT NOW()
+```
+
+### Reglas del Sistema de Rebates
+
+```javascript
+// Requisito: Mínimo $10,000 USD por mes durante el trimestre
+const MONTHLY_MINIMUM_USD = 10000;
+const REBATE_PERCENT = 10;
+
+async function calculateQuarterlyRebates(quarter, year) {
+  const period = await db.rebatePeriods.findFirst({
+    where: { quarter, year }
+  });
+
+  const distributors = await db.users.findMany({
+    where: { role: { in: ['distributor', 'distributor_vip'] } }
+  });
+
+  for (const distributor of distributors) {
+    // Obtener compras de cada mes
+    const month1 = await getMonthlyPurchases(distributor.id, period.start_date, 1);
+    const month2 = await getMonthlyPurchases(distributor.id, period.start_date, 2);
+    const month3 = await getMonthlyPurchases(distributor.id, period.start_date, 3);
+
+    const total = month1 + month2 + month3;
+
+    // ¿Califica? Debe tener mínimo $10,000 en CADA mes
+    const qualifies = month1 >= MONTHLY_MINIMUM_USD &&
+                      month2 >= MONTHLY_MINIMUM_USD &&
+                      month3 >= MONTHLY_MINIMUM_USD;
+
+    const rebateAmount = qualifies ? total * (REBATE_PERCENT / 100) : 0;
+
+    await db.rebateRecords.create({
+      data: {
+        rebate_period_id: period.id,
+        distributor_id: distributor.id,
+        month1_purchases: month1,
+        month2_purchases: month2,
+        month3_purchases: month3,
+        total_purchases: total,
+        qualifies,
+        rebate_percent: REBATE_PERCENT,
+        rebate_amount: rebateAmount,
+      }
+    });
+  }
+}
+```
+
+### Pantalla de Rebates (Distribuidor)
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│  📊 Mis Rebates                                                  │
+├─────────────────────────────────────────────────────────────────┤
+│                                                                 │
+│  Trimestre Actual: Q1 2026                                      │
+│  ─────────────────────────────────────────────────────────────  │
+│                                                                 │
+│  Tus Compras:                                                   │
+│  ┌─────────────┬──────────────┬─────────────────┐               │
+│  │ Mes         │ Compras      │ Mínimo Req.     │               │
+│  ├─────────────┼──────────────┼─────────────────┤               │
+│  │ Enero       │ $12,500.00 ✅│ $10,000.00      │               │
+│  │ Febrero     │ $8,200.00  ❌│ $10,000.00      │               │
+│  │ Marzo       │ En progreso  │ $10,000.00      │               │
+│  └─────────────┴──────────────┴─────────────────┘               │
+│                                                                 │
+│  Estado: ⚠️ No calificas aún (falta cumplir febrero)            │
+│                                                                 │
+│  Rebate potencial (10%): $0.00                                  │
+│  Si llegas al mínimo cada mes: ~$3,000+ USD                     │
+│                                                                 │
+│  ─────────────────────────────────────────────────────────────  │
+│                                                                 │
+│  Historial de Rebates:                                          │
+│  ┌─────────────┬────────────┬───────────┬──────────────┐        │
+│  │ Período     │ Total      │ Rebate    │ Estado       │        │
+│  ├─────────────┼────────────┼───────────┼──────────────┤        │
+│  │ Q4 2025     │ $45,000.00 │ $4,500.00 │ ✅ Pagado    │        │
+│  │ Q3 2025     │ $38,000.00 │ $3,800.00 │ ✅ Pagado    │        │
+│  │ Q2 2025     │ $22,000.00 │ $0.00     │ ❌ No calif. │        │
+│  └─────────────┴────────────┴───────────┴──────────────┘        │
+│                                                                 │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 5. ESTRUCTURA DE BASE DE DATOS COMPLETA
+
+### Tabla: `users` (Usuarios del Sistema)
+
+```sql
+id: UUID PRIMARY KEY
+email: VARCHAR(255) UNIQUE NOT NULL
+phone: VARCHAR(20) NOT NULL                    -- OBLIGATORIO para todos
+company_name: VARCHAR(255) NOT NULL
+contact_name: VARCHAR(255) NOT NULL
+address: TEXT
+city: VARCHAR(100)
+state: VARCHAR(100)
+country: VARCHAR(100) DEFAULT 'México'
+role: ENUM('superadmin', 'admin', 'support', 'distributor_vip', 'distributor') DEFAULT 'distributor'
+vip_discount_percent: DECIMAL(5,2)             -- Solo para VIP (30-50%)
+status: ENUM('pending', 'active', 'inactive', 'rejected') DEFAULT 'pending'
+approved_by: UUID REFERENCES users(id)
+approved_at: TIMESTAMP
+logo_url: VARCHAR(500)
+created_at: TIMESTAMP DEFAULT NOW()
+updated_at: TIMESTAMP DEFAULT NOW()
+```
+
+### Tabla: `verification_codes`
+
+```sql
+id: UUID PRIMARY KEY
+user_id: UUID REFERENCES users(id)
+code: VARCHAR(6) NOT NULL
+type: ENUM('registration', 'login') NOT NULL
+channel: ENUM('email', 'whatsapp') NOT NULL    -- Nuevo: canal de envío
+destination: VARCHAR(255) NOT NULL             -- Email o teléfono
+expires_at: TIMESTAMP NOT NULL
+used: BOOLEAN DEFAULT false
+attempts: INTEGER DEFAULT 0
+created_at: TIMESTAMP DEFAULT NOW()
+```
+
+### Tabla: `customers` (Clientes de Distribuidores)
+
+```sql
+id: UUID PRIMARY KEY
+distributor_id: UUID REFERENCES users(id)
+company_name: VARCHAR(255) NOT NULL
+contact_name: VARCHAR(255)
+email: VARCHAR(255)
+phone: VARCHAR(50) NOT NULL
+address: TEXT
+city: VARCHAR(100)
+state: VARCHAR(100)
+rfc: VARCHAR(20)
+created_at: TIMESTAMP DEFAULT NOW()
+```
+
+### Tabla: `products`
+
+```sql
+id: UUID PRIMARY KEY
+item_code: VARCHAR(20) UNIQUE NOT NULL
+description: VARCHAR(500) NOT NULL
+category: VARCHAR(100) NOT NULL
+nominal_diameter_inches: VARCHAR(20)
+nominal_diameter_mm: INTEGER
+list_price_usd: DECIMAL(10,2) NOT NULL
+is_active: BOOLEAN DEFAULT true
+created_at: TIMESTAMP DEFAULT NOW()
+updated_at: TIMESTAMP DEFAULT NOW()
+```
+
+### Tabla: `quotes`
+
+```sql
+id: UUID PRIMARY KEY
+quote_number: VARCHAR(20) UNIQUE NOT NULL
+distributor_id: UUID REFERENCES users(id)
+customer_id: UUID REFERENCES customers(id)
+project_id: UUID REFERENCES projects(id)       -- Vinculación con proyecto
+customer_name: VARCHAR(255)
+customer_email: VARCHAR(255)
+customer_phone: VARCHAR(50)
+base_discount_percent: DECIMAL(5,2)            -- Descuento base aplicado
+project_bonus_percent: DECIMAL(5,2) DEFAULT 0  -- Bonus por proyecto (+5%)
+prepay_bonus_percent: DECIMAL(5,2) DEFAULT 0   -- Bonus prepago (+10%)
+total_discount_percent: DECIMAL(5,2)           -- Total descuento
+subtotal_usd: DECIMAL(12,2)
+discount_amount_usd: DECIMAL(12,2) DEFAULT 0
+total_usd: DECIMAL(12,2)
+margin_percent: DECIMAL(5,2)                   -- Margen del distribuidor
+notes: TEXT
+valid_until: DATE
+status: ENUM('draft', 'sent', 'accepted', 'rejected', 'expired') DEFAULT 'draft'
+reminder_sent: BOOLEAN DEFAULT false           -- ¿Se envió recordatorio?
+created_at: TIMESTAMP DEFAULT NOW()
+```
+
+### Tabla: `quote_items`
+
+```sql
+id: UUID PRIMARY KEY
+quote_id: UUID REFERENCES quotes(id) ON DELETE CASCADE
+product_id: UUID REFERENCES products(id)
+item_code: VARCHAR(20)
+description: VARCHAR(500)
+quantity: INTEGER NOT NULL
+list_price_usd: DECIMAL(10,2)
+discount_percent: DECIMAL(5,2)                 -- Descuento aplicado
+cost_price_usd: DECIMAL(10,2)                  -- Costo para distribuidor
+sale_price_usd: DECIMAL(10,2)                  -- Precio de venta al cliente
+margin_percent: DECIMAL(5,2)
+line_total_usd: DECIMAL(12,2)
+```
+
+### Tabla: `purchase_orders`
+
+```sql
+id: UUID PRIMARY KEY
+order_number: VARCHAR(20) UNIQUE NOT NULL
+distributor_id: UUID REFERENCES users(id)
+project_id: UUID REFERENCES projects(id)
+payment_type: ENUM('credit', 'prepaid') DEFAULT 'credit'  -- Para bonus prepago
+discount_percent: DECIMAL(5,2)
+subtotal_usd: DECIMAL(12,2)
+total_usd: DECIMAL(12,2)
+notes: TEXT
+status: ENUM('pending', 'sent', 'confirmed', 'shipped', 'delivered') DEFAULT 'pending'
+created_at: TIMESTAMP DEFAULT NOW()
+```
+
+### Tabla: `audit_logs`
+
+```sql
+id: UUID PRIMARY KEY
+user_id: UUID REFERENCES users(id)
+action: VARCHAR(100) NOT NULL
+entity_type: VARCHAR(50)
+entity_id: UUID
+old_values: JSONB
+new_values: JSONB
+ip_address: VARCHAR(45)
+user_agent: TEXT
+created_at: TIMESTAMP DEFAULT NOW()
+```
+
+### Tabla: `price_history`
+
+```sql
+id: UUID PRIMARY KEY
+product_id: UUID REFERENCES products(id)
+old_price: DECIMAL(10,2)
+new_price: DECIMAL(10,2)
+changed_by: UUID REFERENCES users(id)
+change_reason: TEXT
+import_batch_id: UUID
+created_at: TIMESTAMP DEFAULT NOW()
+```
+
+### Tabla: `import_batches`
+
+```sql
+id: UUID PRIMARY KEY
+uploaded_by: UUID REFERENCES users(id)
+filename: VARCHAR(255)
+import_type: ENUM('prices_update', 'products_new', 'mixed') DEFAULT 'prices_update'
+total_rows: INTEGER
+new_products: INTEGER DEFAULT 0
+updated_products: INTEGER DEFAULT 0
+failed_rows: INTEGER
+error_log: JSONB
+status: ENUM('processing', 'completed', 'failed')
+created_at: TIMESTAMP DEFAULT NOW()
+completed_at: TIMESTAMP
+```
+
+### Tabla: `notifications`
+
+```sql
+id: UUID PRIMARY KEY
+user_id: UUID REFERENCES users(id)
+type: ENUM('quote_expiring', 'project_update_required', 'approval_pending', 'rebate_available', 'system')
+title: VARCHAR(255) NOT NULL
+message: TEXT NOT NULL
+link: VARCHAR(500)
+is_read: BOOLEAN DEFAULT false
+created_at: TIMESTAMP DEFAULT NOW()
+```
+
+---
+
+## 6. AUTENTICACIÓN: EMAIL OTP + WHATSAPP
+
+### Flujo de Login
+
+```
+PASO 1: Usuario ingresa email
+        ↓
+PASO 2: Sistema verifica que existe Y está activo
+        ↓
+PASO 3: Usuario elige método de verificación:
+        ├── 📧 "Enviar código por Email"
+        └── 💬 "Enviar código por WhatsApp"
+        ↓
+PASO 4: Sistema envía código de 6 dígitos
+        ↓
+PASO 5: Usuario ingresa código (máx. 3 intentos, expira 10 min)
+        ↓
+PASO 6: Sistema crea sesión JWT (7 días)
+```
+
+### Configuración WhatsApp Business API
+
+```typescript
+// lib/whatsapp.ts
+import axios from 'axios';
+
+const WHATSAPP_API_URL = 'https://graph.facebook.com/v18.0';
+const WHATSAPP_PHONE_NUMBER_ID = process.env.WHATSAPP_PHONE_NUMBER_ID;
+const WHATSAPP_ACCESS_TOKEN = process.env.WHATSAPP_ACCESS_TOKEN;
+
+export async function sendWhatsAppOTP(phone: string, code: string) {
+  try {
+    const response = await axios.post(
+      `${WHATSAPP_API_URL}/${WHATSAPP_PHONE_NUMBER_ID}/messages`,
+      {
+        messaging_product: 'whatsapp',
+        to: phone.replace(/\D/g, ''), // Solo números
+        type: 'template',
+        template: {
+          name: 'otp_verification',  // Template pre-aprobado
+          language: { code: 'es_MX' },
+          components: [
+            {
+              type: 'body',
+              parameters: [
+                { type: 'text', text: code }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        headers: {
+          'Authorization': `Bearer ${WHATSAPP_ACCESS_TOKEN}`,
+          'Content-Type': 'application/json'
+        }
+      }
+    );
+
+    return { success: true, messageId: response.data.messages[0].id };
+  } catch (error) {
+    console.error('Error enviando WhatsApp:', error);
+    throw error;
+  }
+}
+```
+
+### Template de WhatsApp (Pre-aprobado requerido)
+
+```
+Nombre del template: otp_verification
+Idioma: es_MX
+Categoría: AUTHENTICATION
+
+Contenido:
+"Tu código de verificación AIRpipe es: {{1}}
+
+Este código expira en 10 minutos. No lo compartas con nadie.
+
+AIRpipe - Sistemas de tubería para aire comprimido"
+```
+
+### Código de Autenticación
+
+```typescript
+// POST /api/auth/request-code
+async function requestVerificationCode(req, res) {
+  const { email, channel } = req.body; // channel: 'email' | 'whatsapp'
+
+  const user = await db.users.findUnique({ where: { email } });
+
+  if (!user) {
+    return res.status(400).json({ error: 'Usuario no encontrado' });
+  }
+
+  if (user.status !== 'active') {
+    const messages = {
+      pending: 'Tu cuenta está pendiente de aprobación',
+      inactive: 'Tu cuenta está desactivada',
+      rejected: 'Tu solicitud fue rechazada'
+    };
+    return res.status(400).json({ error: messages[user.status] });
+  }
+
+  // Generar código
+  const code = Math.floor(100000 + Math.random() * 900000).toString();
+
+  // Guardar código
+  await db.verificationCodes.create({
+    data: {
+      user_id: user.id,
+      code,
+      type: 'login',
+      channel,
+      destination: channel === 'email' ? user.email : user.phone,
+      expires_at: new Date(Date.now() + 10 * 60 * 1000),
+    }
+  });
+
+  // Enviar según canal
+  if (channel === 'whatsapp') {
+    await sendWhatsAppOTP(user.phone, code);
+    return res.json({
+      message: `Código enviado a WhatsApp ${maskPhone(user.phone)}`,
+      channel: 'whatsapp'
+    });
+  } else {
+    await sendEmailOTP(user.email, code);
+    return res.json({
+      message: `Código enviado a ${maskEmail(user.email)}`,
+      channel: 'email'
+    });
+  }
+}
+
+// Funciones auxiliares
+function maskPhone(phone: string) {
+  return phone.replace(/(\d{2})\d+(\d{2})/, '$1****$2');
+}
+
+function maskEmail(email: string) {
+  const [name, domain] = email.split('@');
+  return `${name[0]}***@${domain}`;
+}
+```
+
+---
+
+## 7. GESTIÓN DE PRODUCTOS CON EXCEL
+
+### Funcionalidades
+
+1. **Descargar Excel actual** - Exporta todos los productos
+2. **Subir Excel para ACTUALIZAR precios** - Modifica precios existentes
+3. **Subir Excel para AGREGAR productos** - Crea nuevos productos
+4. **Subir Excel MIXTO** - Actualiza y agrega en una sola operación
+
+### Importación con Productos Nuevos
+
+```typescript
+// POST /api/products/import
+async function importProducts(req, res) {
+  const workbook = new ExcelJS.Workbook();
+  await workbook.xlsx.load(req.file.buffer);
+
+  const worksheet = workbook.getWorksheet(1);
+  const results = {
+    new: 0,
+    updated: 0,
+    errors: []
+  };
+
+  worksheet.eachRow((row, rowNumber) => {
+    if (rowNumber === 1) return; // Skip header
+
+    const itemCode = row.getCell(1).value?.toString();
+    const description = row.getCell(2).value?.toString();
+    const category = row.getCell(3).value?.toString();
+    const diameterInches = row.getCell(4).value?.toString();
+    const diameterMm = parseInt(row.getCell(5).value) || null;
+    const listPrice = parseFloat(row.getCell(6).value);
+
+    // Validar datos mínimos
+    if (!itemCode || !listPrice) {
+      results.errors.push({ row: rowNumber, error: 'Código o precio faltante' });
+      return;
+    }
+
+    // Buscar si existe
+    const existing = await db.products.findUnique({
+      where: { item_code: itemCode }
+    });
+
+    if (existing) {
+      // ACTUALIZAR precio
+      if (existing.list_price_usd !== listPrice) {
+        await db.products.update({
+          where: { id: existing.id },
+          data: { list_price_usd: listPrice }
+        });
+
+        await db.priceHistory.create({
+          data: {
+            product_id: existing.id,
+            old_price: existing.list_price_usd,
+            new_price: listPrice,
+            changed_by: req.user.id,
+            import_batch_id: batch.id
+          }
+        });
+
+        results.updated++;
+      }
+    } else {
+      // CREAR producto nuevo
+      if (!description || !category) {
+        results.errors.push({
+          row: rowNumber,
+          error: 'Producto nuevo requiere descripción y categoría'
+        });
+        return;
+      }
+
+      await db.products.create({
+        data: {
+          item_code: itemCode,
+          description,
+          category,
+          nominal_diameter_inches: diameterInches,
+          nominal_diameter_mm: diameterMm,
+          list_price_usd: listPrice,
+        }
+      });
+
+      results.new++;
+    }
+  });
+
+  return res.json({
+    message: 'Importación completada',
+    nuevos: results.new,
+    actualizados: results.updated,
+    errores: results.errors.length,
+    detallesErrores: results.errors.slice(0, 10)
+  });
+}
+```
+
+---
+
+## 8. RECORDATORIOS DE COTIZACIONES
+
+### Sistema de Recordatorios Automáticos
+
+```typescript
+// Cron job: Ejecutar diariamente a las 8:00 AM
+async function sendQuoteReminders() {
+  const today = new Date();
+  const in7Days = new Date(today);
+  in7Days.setDate(in7Days.getDate() + 7);
+
+  // Cotizaciones que vencen en 7 días
+  const expiringQuotes = await db.quotes.findMany({
+    where: {
+      status: 'sent',
+      valid_until: {
+        gte: today,
+        lte: in7Days
+      },
+      reminder_sent: false
+    },
+    include: { distributor: true }
+  });
+
+  for (const quote of expiringQuotes) {
+    // Crear notificación en dashboard
+    await db.notifications.create({
+      data: {
+        user_id: quote.distributor_id,
+        type: 'quote_expiring',
+        title: 'Cotización por vencer',
+        message: `La cotización ${quote.quote_number} vence el ${formatDate(quote.valid_until)}`,
+        link: `/cotizaciones/${quote.id}`
+      }
+    });
+
+    // Enviar email
+    await sendEmail({
+      to: quote.distributor.email,
+      subject: `⏰ Cotización ${quote.quote_number} vence pronto`,
+      html: `
+        <h2>Recordatorio de Cotización</h2>
+        <p>Tu cotización <strong>${quote.quote_number}</strong> para
+           <strong>${quote.customer_name}</strong> vence el
+           <strong>${formatDate(quote.valid_until)}</strong>.</p>
+        <p>Total: <strong>${formatCurrency(quote.total_usd)}</strong></p>
+        <p><a href="${APP_URL}/cotizaciones/${quote.id}">Ver cotización</a></p>
+      `
+    });
+
+    // Marcar como enviado
+    await db.quotes.update({
+      where: { id: quote.id },
+      data: { reminder_sent: true }
+    });
+  }
+}
+```
+
+### Dashboard con Notificaciones
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│  🔔 Notificaciones                                    [3 nuevas] │
+├─────────────────────────────────────────────────────────────────┤
+│                                                                 │
+│  ⏰ Cotización por vencer                        Hace 2 horas   │
+│     COT-2026-00045 vence el 05/02/2026                         │
+│     [Ver cotización]                                            │
+│                                                                 │
+│  📋 Actualización de proyecto requerida          Hace 1 día    │
+│     PROY-2026-00012 requiere actualización                     │
+│     [Actualizar proyecto]                                       │
+│                                                                 │
+│  💰 Rebate disponible                             Hace 3 días   │
+│     Tu rebate Q4 2025 de $4,500 está listo                     │
+│     [Ver detalles]                                              │
+│                                                                 │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 9. REPORTES MENSUALES
+
+### Reporte: Productos Más Cotizados/Ordenados
+
+```typescript
+// GET /api/reports/top-products
+async function getTopProductsReport(req, res) {
+  const { period = 'month', limit = 20 } = req.query;
+
+  const startDate = period === 'month'
+    ? startOfMonth(new Date())
+    : startOfQuarter(new Date());
+
+  // Productos más cotizados
+  const topQuoted = await db.$queryRaw`
+    SELECT
+      p.item_code,
+      p.description,
+      p.category,
+      SUM(qi.quantity) as total_quoted,
+      COUNT(DISTINCT q.id) as quote_count
+    FROM quote_items qi
+    JOIN products p ON qi.product_id = p.id
+    JOIN quotes q ON qi.quote_id = q.id
+    WHERE q.created_at >= ${startDate}
+    GROUP BY p.id
+    ORDER BY total_quoted DESC
+    LIMIT ${limit}
+  `;
+
+  // Productos más ordenados
+  const topOrdered = await db.$queryRaw`
+    SELECT
+      p.item_code,
+      p.description,
+      p.category,
+      SUM(poi.quantity) as total_ordered,
+      COUNT(DISTINCT po.id) as order_count,
+      SUM(poi.line_total_usd) as total_revenue
+    FROM purchase_order_items poi
+    JOIN products p ON poi.product_id = p.id
+    JOIN purchase_orders po ON poi.purchase_order_id = po.id
+    WHERE po.created_at >= ${startDate}
+      AND po.status NOT IN ('cancelled')
+    GROUP BY p.id
+    ORDER BY total_ordered DESC
+    LIMIT ${limit}
+  `;
+
+  return res.json({
+    period: period,
+    startDate: startDate,
+    topQuoted,
+    topOrdered,
+    // Recomendaciones de inventario
+    recommendations: generateInventoryRecommendations(topOrdered)
+  });
+}
+
+function generateInventoryRecommendations(topProducts) {
+  return topProducts.map(p => ({
+    itemCode: p.item_code,
+    description: p.description,
+    avgMonthlyOrders: p.total_ordered,
+    suggestedMinStock: Math.ceil(p.total_ordered * 1.5),
+    suggestedMaxStock: Math.ceil(p.total_ordered * 3),
+  }));
+}
+```
+
+### Pantalla de Reportes (Admin/SuperAdmin)
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│  📊 Reportes Mensuales                                          │
+├─────────────────────────────────────────────────────────────────┤
+│                                                                 │
+│  Período: [Enero 2026 ▼]                                        │
+│                                                                 │
+│  ═══════════════════════════════════════════════════════════    │
+│  🏆 Top 10 Productos Más Ordenados                              │
+│  ─────────────────────────────────────────────────────────────  │
+│                                                                 │
+│  1. A150 - 63mm Elbow 90°                                       │
+│     Ordenados: 245 uds | Ventas: $12,450 USD                   │
+│     📦 Stock sugerido: Min 370, Max 735                         │
+│                                                                 │
+│  2. 0000 - 25mm Pipe (L=19')                                   │
+│     Ordenados: 189 uds | Ventas: $8,234 USD                    │
+│     📦 Stock sugerido: Min 284, Max 567                         │
+│                                                                 │
+│  3. 1110 - 25mm (1") Bracket Fixing                            │
+│     Ordenados: 156 uds | Ventas: $1,872 USD                    │
+│     📦 Stock sugerido: Min 234, Max 468                         │
+│                                                                 │
+│  [Ver reporte completo]  [📥 Exportar Excel]                    │
+│                                                                 │
+│  ═══════════════════════════════════════════════════════════    │
+│  📈 Cotizaciones Cerradas por Distribuidor                      │
+│  ─────────────────────────────────────────────────────────────  │
+│                                                                 │
+│  Distribuidor Norte S.A.        12 cerradas  | $45,000 USD     │
+│  Neumática Industrial           8 cerradas   | $32,500 USD     │
+│  Compresores del Pacífico       6 cerradas   | $28,000 USD     │
+│                                                                 │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 10. VARIABLES DE ENTORNO
+
+```env
+# Base de datos
+DATABASE_URL=postgresql://...
+
+# Autenticación
+JWT_SECRET=tu-secreto-seguro
+SESSION_EXPIRY_DAYS=7
+
+# Email (Resend)
+RESEND_API_KEY=re_xxxxx
+EMAIL_FROM=noreply@airpipe.com.mx
+
+# WhatsApp Business API
+WHATSAPP_PHONE_NUMBER_ID=123456789
+WHATSAPP_ACCESS_TOKEN=EAAxxxxxxxxx
+WHATSAPP_BUSINESS_ACCOUNT_ID=987654321
+
+# App
+APP_URL=https://tu-app.replit.app
+AIRPIPE_ORDER_EMAIL=orders@airpipeusa.com
+SUPERADMIN_EMAIL=jesus@airpipe.com.mx
+
+# Configuración de negocio
+BASE_DISCOUNT_PERCENT=30
+PROJECT_BONUS_PERCENT=5
+PREPAY_BONUS_PERCENT=10
+REBATE_PERCENT=10
+MONTHLY_MINIMUM_USD=10000
+```
+
+---
+
+## 11. SEED INICIAL
+
+```typescript
+// prisma/seed.ts
+
+async function main() {
+  // 1. Crear SuperAdmin
+  await prisma.users.upsert({
+    where: { email: 'jesus@airpipe.com.mx' },
+    update: {},
+    create: {
+      email: 'jesus@airpipe.com.mx',
+      phone: '+521234567890',
+      company_name: 'AIRpipe',
+      contact_name: 'Jesus',
+      role: 'superadmin',
+      status: 'active',
+    },
+  });
+
+  // 2. Crear períodos de rebate para el año actual
+  const currentYear = new Date().getFullYear();
+  const quarters = [
+    { q: 1, start: `${currentYear}-01-01`, end: `${currentYear}-03-31` },
+    { q: 2, start: `${currentYear}-04-01`, end: `${currentYear}-06-30` },
+    { q: 3, start: `${currentYear}-07-01`, end: `${currentYear}-09-30` },
+    { q: 4, start: `${currentYear}-10-01`, end: `${currentYear}-12-31` },
+  ];
+
+  for (const q of quarters) {
+    await prisma.rebatePeriods.upsert({
+      where: {
+        quarter_year: { quarter: q.q, year: currentYear }
+      },
+      update: {},
+      create: {
+        quarter: q.q,
+        year: currentYear,
+        start_date: new Date(q.start),
+        end_date: new Date(q.end),
+        status: 'open',
+      },
+    });
+  }
+
+  // 3. Cargar productos (usar archivo JSON separado)
+  const products = require('./products-seed.json');
+
+  for (const product of products) {
+    await prisma.products.upsert({
+      where: { item_code: product.item_code },
+      update: { list_price_usd: product.list_price_usd },
+      create: product,
+    });
+  }
+
+  console.log('Seed completado');
+}
+```
+
+---
+
+## 12. ORDEN DE IMPLEMENTACIÓN
+
+1. **Primero**: Actualizar esquema Prisma con todas las tablas nuevas
+2. **Segundo**: Implementar sistema de roles y permisos
+3. **Tercero**: Crear autenticación Email OTP + WhatsApp
+4. **Cuarto**: Implementar flujo de registro con aprobación
+5. **Quinto**: Crear CRUD de proyectos/leads
+6. **Sexto**: Implementar lógica de descuentos escalonados
+7. **Séptimo**: Crear sistema de rebates
+8. **Octavo**: Implementar import/export Excel (con productos nuevos)
+9. **Noveno**: Crear sistema de notificaciones y recordatorios
+10. **Décimo**: Implementar reportes mensuales
+11. **Undécimo**: Probar todos los flujos end-to-end
+
+---
+
+## 13. NOTAS IMPORTANTES
+
+- **NUNCA** permitir login sin verificación (Email OTP o WhatsApp)
+- **Teléfono obligatorio** para todos los usuarios
+- El SuperAdmin inicial se configura en el seed
+- Los descuentos se calculan dinámicamente según:
+  - Tipo de usuario (VIP vs normal)
+  - Si tiene proyecto registrado
+  - Si es prepago
+- Los proyectos expiran si no se actualizan cada 30 días
+- Los rebates requieren mínimo $10,000 USD en CADA mes del trimestre
+- Todos los cambios de precios y acciones admin quedan en audit_logs

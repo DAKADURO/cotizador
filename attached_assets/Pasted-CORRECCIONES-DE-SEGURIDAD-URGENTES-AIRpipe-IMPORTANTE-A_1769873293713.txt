@@ -1,0 +1,177 @@
+CORRECCIONES DE SEGURIDAD URGENTES - AIRpipe
+
+## ⚠️ IMPORTANTE: Aplicar TODOS estos cambios antes de producción
+
+---
+
+## 1. PROTEGER ENDPOINTS EXPUESTOS (CRÍTICO)
+
+Los siguientes endpoints están accesibles sin autenticación y DEBEN protegerse:
+
+### Archivo: `server/routes/users.ts`
+```typescript
+import { requireAuth, requireRole } from '../middleware/auth';
+
+// CAMBIAR DE:
+router.get('/api/users', getUsers);
+
+// A:
+router.get('/api/users', requireAuth, requireRole('admin', 'superadmin'), getUsers);
+```
+
+### Archivo: `server/routes/orders.ts`
+```typescript
+import { requireAuth } from '../middleware/auth';
+
+// CAMBIAR DE:
+router.get('/api/orders', getOrders);
+
+// A:
+router.get('/api/orders', requireAuth, getOrders);
+router.get('/api/orders/:id', requireAuth, getOrderById);
+router.post('/api/orders', requireAuth, createOrder);
+router.put('/api/orders/:id', requireAuth, updateOrder);
+router.delete('/api/orders/:id', requireAuth, deleteOrder);
+```
+
+### Archivo: `server/routes/distributors.ts`
+```typescript
+import { requireAuth, requireRole } from '../middleware/auth';
+
+// CAMBIAR DE:
+router.get('/api/distributors', getDistributors);
+
+// A:
+router.get('/api/distributors', requireAuth, requireRole('admin', 'superadmin'), getDistributors);
+```
+
+---
+
+## 2. IMPLEMENTAR RATE LIMITING (CRÍTICO)
+
+### Paso 1: Instalar dependencias
+```bash
+npm install express-rate-limit helmet
+```
+
+### Paso 2: Crear archivo `server/middleware/rateLimit.ts`
+```typescript
+import rateLimit from 'express-rate-limit';
+
+// Rate limiter para login/OTP
+export const authRateLimiter = rateLimit({
+  windowMs: 60 * 1000, // 1 minuto
+  max: 5, // máximo 5 intentos por minuto
+  message: {
+    error: 'Demasiados intentos. Espera 1 minuto.',
+    code: 'RATE_LIMIT_EXCEEDED'
+  },
+  standardHeaders: true,
+  legacyHeaders: false
+});
+
+// Rate limiter general para API
+export const apiRateLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 100,
+  message: {
+    error: 'Límite de solicitudes excedido.',
+    code: 'API_RATE_LIMIT'
+  }
+});
+```
+
+### Paso 3: Aplicar en `server/index.ts` o `server/app.ts`
+```typescript
+import helmet from 'helmet';
+import { authRateLimiter, apiRateLimiter } from './middleware/rateLimit';
+
+// Agregar ANTES de las rutas:
+app.use(helmet()); // Headers de seguridad
+app.use('/api', apiRateLimiter); // Rate limit general
+```
+
+### Paso 4: Aplicar en rutas de autenticación
+```typescript
+// En server/routes/auth.ts
+import { authRateLimiter } from '../middleware/rateLimit';
+
+router.post('/api/send-code', authRateLimiter, sendCode);
+router.post('/api/verify-code', authRateLimiter, verifyCode);
+```
+
+---
+
+## 3. AGREGAR HEADERS DE SEGURIDAD (ALTO)
+
+El paquete `helmet` del paso anterior agrega automáticamente:
+- X-Content-Type-Options: nosniff
+- X-Frame-Options: DENY
+- X-XSS-Protection
+- Strict-Transport-Security (HSTS)
+
+### Ocultar X-Powered-By (ya incluido en helmet, pero verificar):
+```typescript
+app.disable('x-powered-by');
+// O con helmet:
+app.use(helmet());
+```
+
+---
+
+## 4. VALIDAR LONGITUD DE EMAIL (MEDIO)
+
+### En `server/routes/auth.ts`:
+```typescript
+async function sendCode(req, res) {
+  const { email } = req.body;
+
+  if (!email) {
+    return res.status(400).json({ error: 'Email requerido' });
+  }
+
+  // AGREGAR ESTA VALIDACIÓN:
+  if (email.length > 255) {
+    return res.status(400).json({ error: 'Email demasiado largo' });
+  }
+
+  // resto del código...
+}
+```
+
+---
+
+## RESUMEN DE CAMBIOS
+
+| Archivo | Cambio |
+|---------|--------|
+| `package.json` | Agregar `express-rate-limit` y `helmet` |
+| `server/middleware/rateLimit.ts` | CREAR nuevo archivo |
+| `server/index.ts` | Importar helmet y rate limiters |
+| `server/routes/users.ts` | Agregar `requireAuth, requireRole` |
+| `server/routes/orders.ts` | Agregar `requireAuth` a todas las rutas |
+| `server/routes/distributors.ts` | Agregar `requireAuth, requireRole` |
+| `server/routes/auth.ts` | Agregar `authRateLimiter` y validación email |
+
+---
+
+## VERIFICACIÓN
+
+Después de aplicar los cambios, estos endpoints deben retornar **401 Unauthorized** sin token:
+
+```bash
+curl -X GET https://tu-app.replit.dev/api/users
+# Esperado: {"error":"No autorizado"} con status 401
+
+curl -X GET https://tu-app.replit.dev/api/orders
+# Esperado: {"error":"No autorizado"} con status 401
+
+curl -X GET https://tu-app.replit.dev/api/distributors
+# Esperado: {"error":"No autorizado"} con status 401
+```
+
+Y el rate limiting debe bloquear después de 5 intentos rápidos:
+```bash
+# Después de 5 requests rápidos a /api/send-code:
+# Esperado: {"error":"Demasiados intentos..."} con status 429
+```

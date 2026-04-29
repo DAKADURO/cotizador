@@ -1,0 +1,172 @@
+# ✅ CORRECCIÓN V9 - 3 ISSUES RESTANTES
+
+## ✅ ISSUE 1: CHAT API - CORREGIDO
+El Chat API ya funciona correctamente. ¡Bien hecho!
+
+---
+
+## ❌ ISSUE 2: /admin/categorias SIGUE EN BLANCO
+
+### Evidencia actual:
+```javascript
+// URL: https://airpipe.replit.app/admin/categorias
+{ bodyLength: 0, rootLength: 0 }  // Página completamente vacía
+```
+
+### Diagnóstico necesario:
+```bash
+# 1. Ver qué rutas están definidas
+grep -rn "categorias" client/src/
+
+# 2. Ver si categories.tsx exporta correctamente
+head -50 client/src/pages/categories.tsx
+
+# 3. Ver el router principal
+cat client/src/App.tsx | grep -A2 -B2 "Route"
+```
+
+### Posibles problemas y soluciones:
+
+**A) Si la ruta NO existe en App.tsx:**
+```tsx
+// Agregar en client/src/App.tsx
+import Categories from './pages/categories';
+
+// Dentro de <Routes>:
+<Route path="/admin/categorias" element={<Categories />} />
+```
+
+**B) Si categories.tsx NO exporta default:**
+```tsx
+// En client/src/pages/categories.tsx, asegurar:
+export default function Categories() {
+  return (
+    <div className="container mx-auto p-6">
+      <h1 className="text-3xl font-bold">Gestión de Categorías</h1>
+      {/* contenido */}
+    </div>
+  );
+}
+```
+
+**C) Si hay error de importación:**
+Verificar que el path del import coincida con la ubicación real del archivo.
+
+---
+
+## ❌ ISSUE 3 y 4: TABS VACÍOS EN /asistente
+
+### Evidencia actual:
+```javascript
+// En https://airpipe.replit.app/asistente
+panels: [
+  { index: 0, chars: 347, inputs: 4 },  // ✅ Sizing OK
+  { index: 1, chars: 0, inputs: 0 },    // ❌ Pre-Cotización VACÍO
+  { index: 2, chars: 0, inputs: 0 }     // ❌ Chat IA VACÍO
+]
+```
+
+### Diagnóstico necesario:
+```bash
+# Ver estructura de tabs en assistant/index.tsx
+grep -n "TabsContent" client/src/pages/assistant/index.tsx
+grep -A10 'value="prequote"' client/src/pages/assistant/index.tsx
+grep -A10 'value="chat"' client/src/pages/assistant/index.tsx
+```
+
+### Solución:
+**Editar** `client/src/pages/assistant/index.tsx`
+
+Buscar los TabsContent vacíos y agregar contenido:
+
+```tsx
+{/* Tab Pre-Cotización */}
+<TabsContent value="prequote">
+  <Card>
+    <CardHeader>
+      <CardTitle>Pre-Cotización Rápida</CardTitle>
+    </CardHeader>
+    <CardContent className="space-y-4">
+      <div>
+        <Label>Diámetro Nominal</Label>
+        <Select>
+          <SelectTrigger>
+            <SelectValue placeholder="Seleccionar DN..." />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="DN20">DN20</SelectItem>
+            <SelectItem value="DN25">DN25</SelectItem>
+            <SelectItem value="DN32">DN32</SelectItem>
+            <SelectItem value="DN40">DN40</SelectItem>
+            <SelectItem value="DN50">DN50</SelectItem>
+            <SelectItem value="DN63">DN63</SelectItem>
+          </SelectContent>
+        </Select>
+      </div>
+      <div>
+        <Label>Longitud (metros)</Label>
+        <Input type="number" placeholder="Ej: 100" />
+      </div>
+      <Button className="w-full">Buscar Productos</Button>
+    </CardContent>
+  </Card>
+</TabsContent>
+
+{/* Tab Chat IA */}
+<TabsContent value="chat">
+  <Card>
+    <CardHeader>
+      <CardTitle>Chat con IA</CardTitle>
+    </CardHeader>
+    <CardContent>
+      <div className="h-64 border rounded p-4 mb-4 bg-muted">
+        <p className="text-muted-foreground">Escribe tu consulta sobre productos AIRpipe...</p>
+      </div>
+      <div className="flex gap-2">
+        <Input placeholder="¿Qué tubería necesito para...?" className="flex-1" />
+        <Button>Enviar</Button>
+      </div>
+    </CardContent>
+  </Card>
+</TabsContent>
+```
+
+**IMPORTANTE**: Asegurar que los imports necesarios estén al inicio del archivo:
+```tsx
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+```
+
+---
+
+## ✅ VERIFICACIÓN POST-CORRECCIÓN
+
+1. **Rebuild**: `npm run build`
+2. **Restart**: Stop + Run
+
+3. **Test /admin/categorias**:
+   - Navegar a https://airpipe.replit.app/admin/categorias
+   - ✅ Esperado: Ver "Gestión de Categorías" con contenido
+
+4. **Test Tabs**:
+   - Navegar a https://airpipe.replit.app/asistente
+   - Click en "Pre-Cotización" → ✅ Debe mostrar selector DN + input longitud
+   - Click en "Chat IA" → ✅ Debe mostrar área de chat + input + botón
+
+---
+
+## RESUMEN DE CAMBIOS NECESARIOS
+
+| Archivo | Acción |
+|---------|--------|
+| `client/src/App.tsx` | Verificar/agregar ruta `/admin/categorias` |
+| `client/src/pages/categories.tsx` | Verificar export default |
+| `client/src/pages/assistant/index.tsx` | Agregar contenido a TabsContent prequote y chat |
+
+---
+
+**Fecha**: 3 Feb 2026
+**Progreso**: 1/4 issues corregidos (Chat API ✅)

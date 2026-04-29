@@ -1,0 +1,477 @@
+# 🔧 PROMPT PARA REPLIT - CORRECCIÓN FLUJO DE EMAILS
+
+## 📋 CONTEXTO DEL PROYECTO
+
+Sistema B2B Quote AIRpipe construido con TypeScript, Express, Drizzle ORM y Resend para emails.
+
+**PRINCIPIOS DE DESARROLLO:**
+- ✅ **ROBUSTEZ**: Código a prueba de fallos con validaciones exhaustivas y manejo de errores
+- ✅ **SEGURIDAD**: Protección contra vulnerabilidades, auditoría de eventos críticos
+- ✅ **AGILIDAD**: Código limpio, modular y fácil de mantener
+
+---
+
+## 🎯 OBJETIVO DE ESTA CORRECCIÓN
+
+Implementar 3 mejoras críticas en el flujo de autenticación y emails:
+
+1. **Agregar email de confirmación al cambiar contraseña** (seguridad)
+2. **Mejorar función changePassword()** para reiniciar intentos y desbloquear cuenta
+3. **Implementar email automático de registro** cuando superadmin aprueba usuario
+
+---
+
+## 🚀 INSTRUCCIONES PARA REPLIT
+
+### TAREA 1: Crear función sendPasswordChangeEmail()
+
+**Archivo**: `server/services/otp.ts`
+
+**Ubicación**: Después de la función `sendPasswordResetEmail()` (línea 297)
+
+**Instrucciones**:
+```
+Agrega una nueva función exportada llamada sendPasswordChangeEmail() que:
+
+1. Reciba parámetros: email (string) y metadata opcional (nombre de usuario, fecha/hora, IP)
+2. Use el mismo patrón de getResendClient() para obtener credenciales
+3. Maneje errores con try-catch y logs descriptivos
+4. Envíe un email profesional con:
+   - Logo AIRpipe (usar la misma URL de cloudinary de las otras funciones)
+   - Mensaje claro: "Tu contraseña fue cambiada exitosamente"
+   - Fecha y hora del cambio
+   - Mensaje de seguridad: "Si no realizaste este cambio, contacta inmediatamente a soporte"
+   - Footer con copyright y datos de contacto AIRpipe
+5. Retorne boolean (true/false) indicando éxito
+6. Use el mismo estilo de template HTML inline que sendPasswordResetEmail()
+
+IMPORTANTE:
+- NO uses archivos externos para el template
+- Mantén consistencia visual con los otros emails del sistema
+- Agrega logs con prefijo [PASSWORD CHANGE]
+- Si Resend no está configurado, logea advertencia pero NO lances error
+```
+
+**Template de email sugerido**:
+```html
+<div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
+  <div style="background-color: #ffffff; padding: 30px; text-align: center;">
+    <img src="https://res.cloudinary.com/dszmvj8zh/image/upload/v1769897981/AIRpipe_Logo.png" alt="AIRpipe" width="180">
+    <p style="color: #6b7280; font-size: 14px; margin: 10px 0 0;">Sistema de Cotizaciones B2B</p>
+  </div>
+
+  <div style="background-color: #f8fafc; border-radius: 8px; padding: 30px;">
+    <h2 style="color: #334155; margin-top: 0;">✅ Contraseña Actualizada</h2>
+    <p style="color: #64748b; margin-bottom: 20px;">
+      Tu contraseña fue cambiada exitosamente el ${fecha} a las ${hora}.
+    </p>
+
+    <div style="background-color: #ffffff; border-left: 4px solid #059669; padding: 15px; margin: 20px 0;">
+      <p style="color: #334155; margin: 0; font-size: 14px;">
+        <strong>Por tu seguridad:</strong> Si no realizaste este cambio,
+        contacta inmediatamente a nuestro equipo de soporte.
+      </p>
+    </div>
+
+    <p style="color: #94a3b8; font-size: 14px; margin-top: 20px;">
+      Esta es una notificación automática para proteger tu cuenta.
+    </p>
+  </div>
+
+  <div style="text-align: center; margin-top: 30px; color: #94a3b8; font-size: 12px;">
+    <p>© ${año} AIRpipe México. Todos los derechos reservados.</p>
+    <p>www.airpipe.com.mx | contacto@airpipe.com.mx</p>
+  </div>
+</div>
+```
+
+---
+
+### TAREA 2: Mejorar función changePassword()
+
+**Archivo**: `server/services/auth.ts`
+
+**Ubicación**: Función `changePassword()` (líneas 184-210)
+
+**Instrucciones**:
+```
+Modifica la función changePassword() para que sea más robusta:
+
+CAMBIOS EN EL UPDATE (línea 204):
+Agrega estos campos al objeto del .set():
+- failedLoginAttempts: 0  (reinicia contador de intentos fallidos)
+- lockedUntil: null  (desbloquea la cuenta si estaba bloqueada)
+
+Mantén los campos existentes:
+- passwordHash
+- passwordChangedAt: new Date()
+
+RESULTADO ESPERADO:
+await db.update(distributors).set({
+  passwordHash,
+  passwordChangedAt: new Date(),
+  failedLoginAttempts: 0,
+  lockedUntil: null,
+}).where(eq(distributors.id, distributor.id));
+
+RAZONAMIENTO:
+- Al cambiar contraseña exitosamente, el usuario demostró que tiene acceso legítimo
+- Debe poder iniciar sesión inmediatamente sin intentos fallidos previos
+- Si la cuenta estaba bloqueada, debe desbloquearse automáticamente
+- Esto mantiene paridad con completePasswordReset() que ya hace esto
+
+NO MODIFIQUES:
+- La validación de contraseña actual
+- El manejo de errores existente
+- La estructura de la función
+```
+
+---
+
+### TAREA 3: Llamar sendPasswordChangeEmail() desde el endpoint
+
+**Archivo**: `server/routes.ts`
+
+**Ubicación**: Endpoint POST /api/auth/change-password (línea 751-777)
+
+**Instrucciones**:
+```
+Después de la línea 760 (después del if (!result.success)), agrega:
+
+1. Importa la función al inicio del archivo:
+   import { sendPasswordChangeEmail } from "./services/otp";
+
+2. Después de logAudit (línea 762-770), agrega el envío de email:
+
+// Enviar email de confirmación
+try {
+  const emailSent = await sendPasswordChangeEmail(
+    req.user!.email,
+    {
+      userName: req.user!.contactName || req.user!.companyName,
+      changedAt: new Date().toLocaleString('es-MX', {
+        timeZone: 'America/Mexico_City',
+        dateStyle: 'long',
+        timeStyle: 'short'
+      }),
+      ipAddress: req.ip || req.connection.remoteAddress
+    }
+  );
+
+  if (emailSent) {
+    console.log(`[AUTH] Password change confirmation sent to ${req.user!.email}`);
+  } else {
+    console.warn(`[AUTH] Failed to send password change email to ${req.user!.email}`);
+  }
+} catch (emailError) {
+  // No fallar la operación si el email falla
+  console.error(`[AUTH] Error sending password change email:`, emailError);
+}
+
+IMPORTANTE:
+- El try-catch asegura que un fallo de email NO impida el cambio de contraseña
+- Mantén el res.json({ success: true }) al final
+- Los logs ayudan a debuggear problemas de email
+- El formato de fecha usa zona horaria de México
+```
+
+---
+
+### TAREA 4: Crear función sendRegistrationEmail()
+
+**Archivo**: `server/services/otp.ts`
+
+**Ubicación**: Después de `sendPasswordChangeEmail()`
+
+**Instrucciones**:
+```
+Crea una función exportada llamada sendRegistrationEmail() que:
+
+PARÁMETROS:
+- email: string (email del nuevo usuario)
+- token: string (registration token generado)
+- userData: objeto con { companyName, contactName }
+- appUrl: string (URL base de la aplicación)
+
+FUNCIONALIDAD:
+1. Construye URL completa: ${appUrl}/complete-registration?token=${token}
+2. Envía email profesional de bienvenida con:
+   - Felicitación por aprobación
+   - Instrucciones claras para completar registro
+   - Link/botón prominente con la URL de registro
+   - Fecha de expiración del token (7 días)
+   - Información de contacto si tiene problemas
+
+TEMPLATE SUGERIDO:
+- Título: "¡Bienvenido a AIRpipe! Tu cuenta ha sido aprobada"
+- Tono: Profesional pero amigable
+- Call-to-action claro: "Completar Registro" (botón azul)
+- Incluir información: "Este enlace expira en 7 días"
+- Soporte: "¿Necesitas ayuda? Contacta a contacto@airpipe.com.mx"
+
+MANEJO DE ERRORES:
+- try-catch completo
+- Logs con prefijo [REGISTRATION EMAIL]
+- Retorna boolean
+- Si Resend no configurado, solo logea advertencia
+
+EJEMPLO DE BOTÓN HTML:
+<a href="${registrationUrl}"
+   style="display: inline-block; background-color: #0284c7; color: white;
+          padding: 12px 30px; text-decoration: none; border-radius: 6px;
+          font-weight: bold; margin: 20px 0;">
+  Completar mi Registro
+</a>
+```
+
+---
+
+### TAREA 5: Integrar sendRegistrationEmail() en aprobación
+
+**Archivo**: `server/services/accessRequests.ts`
+
+**Ubicación**: Función `approveAccessRequest()` (línea 139, antes del return)
+
+**Instrucciones**:
+```
+DESPUÉS de actualizar accessRequests (línea 120-132) y ANTES del return (línea 134):
+
+Agrega esta sección:
+
+// Enviar email de registro al usuario aprobado
+try {
+  const appUrl = process.env.APP_URL || 'https://airpipe.com.mx';
+  const emailSent = await sendRegistrationEmail(
+    newUser.email,
+    registrationToken,
+    {
+      companyName: newUser.companyName,
+      contactName: newUser.contactName || 'Usuario'
+    },
+    appUrl
+  );
+
+  if (emailSent) {
+    console.log(`[ACCESS REQUEST] Registration email sent to ${newUser.email}`);
+  } else {
+    console.warn(`[ACCESS REQUEST] Could not send registration email to ${newUser.email}`);
+  }
+} catch (emailError) {
+  console.error(`[ACCESS REQUEST] Error sending registration email:`, emailError);
+}
+
+IMPORTANTE PARA LA IMPORTACIÓN:
+Al inicio del archivo, importa:
+import { sendRegistrationEmail } from "./otp";
+
+NOTAS:
+- El email se envía DESPUÉS de crear el usuario y actualizar la solicitud
+- Si el email falla, la aprobación YA se completó (no se revierte)
+- Esto automatiza lo que antes se hacía manualmente
+- El superadmin verá en los logs si el email se envió correctamente
+```
+
+---
+
+### TAREA 6 (OPCIONAL): Agregar variable de entorno
+
+**Archivo**: `.env.example`
+
+**Instrucciones**:
+```
+Agrega esta línea al archivo .env.example si no existe:
+
+# URL base de la aplicación (para emails)
+APP_URL=https://airpipe.com.mx
+
+Y asegúrate de que tu .env local tenga el valor correcto.
+
+Si estás en desarrollo, usa:
+APP_URL=http://localhost:5000
+
+Si estás en producción, usa tu dominio real.
+```
+
+---
+
+## ✅ VALIDACIÓN Y TESTING
+
+Después de implementar los cambios, prueba estos escenarios:
+
+### TEST 1: Cambio de contraseña
+```bash
+# 1. Login con usuario existente
+# 2. Cambiar contraseña desde el panel
+# 3. VERIFICAR:
+#    ✓ Email de confirmación recibido
+#    ✓ Puede hacer login inmediatamente con nueva contraseña
+#    ✓ Si tenía intentos fallidos, fueron reiniciados
+#    ✓ Si estaba bloqueado, fue desbloqueado
+```
+
+### TEST 2: Aprobación de usuario nuevo
+```bash
+# 1. Crear solicitud de acceso
+# 2. Superadmin aprueba la solicitud
+# 3. VERIFICAR:
+#    ✓ Email de bienvenida recibido
+#    ✓ Link de registro funcional
+#    ✓ Usuario puede completar registro
+#    ✓ Status cambia a 'active' después de crear contraseña
+```
+
+### TEST 3: Manejo de errores de email
+```bash
+# 1. Temporalmente desactiva Resend (quita API key)
+# 2. Intenta cambiar contraseña
+# 3. VERIFICAR:
+#    ✓ Contraseña SÍ se cambia (operación no falla)
+#    ✓ Log de advertencia aparece
+#    ✓ Usuario puede continuar usando el sistema
+```
+
+---
+
+## 🔒 CONSIDERACIONES DE SEGURIDAD
+
+### ✅ BUENAS PRÁCTICAS IMPLEMENTADAS:
+
+1. **Separación de concerns**: Email falla ≠ operación falla
+2. **Logging detallado**: Todos los eventos de seguridad se registran
+3. **Validación de entrada**: Se mantienen las validaciones existentes
+4. **Rate limiting**: Ya existe en los endpoints (no tocar)
+5. **Tokens seguros**: Se mantiene crypto.randomBytes()
+6. **Información sensible**: Nunca se incluye en logs públicos
+
+### ⚠️ NUNCA HAGAS ESTO:
+
+- ❌ NO incluyas passwords en logs
+- ❌ NO incluyas tokens completos en logs (solo primeros 8 chars)
+- ❌ NO hagas que el cambio de contraseña falle si el email falla
+- ❌ NO uses console.log() para errores (usa console.error())
+- ❌ NO expongas información del sistema en mensajes de error al usuario
+
+---
+
+## 📊 CRITERIOS DE ÉXITO
+
+Esta implementación será exitosa si:
+
+- ✅ **ROBUSTEZ**:
+  - Sistema funciona incluso si emails fallan
+  - Manejo completo de errores en cada función
+  - Validaciones exhaustivas en todos los inputs
+
+- ✅ **SEGURIDAD**:
+  - Usuario notificado de cambios en su cuenta
+  - Auditoría completa de eventos críticos
+  - Tokens seguros con expiración
+  - Información sensible protegida
+
+- ✅ **AGILIDAD**:
+  - Código modular y reutilizable
+  - Funciones con responsabilidad única
+  - Fácil de testear y mantener
+  - Logs claros para debugging
+
+- ✅ **EXPERIENCIA DE USUARIO**:
+  - Proceso de aprobación automatizado
+  - Confirmaciones inmediatas de cambios
+  - Mensajes claros y profesionales
+  - Sin fricción en el flujo de autenticación
+
+---
+
+## 🐛 DEBUGGING
+
+Si algo no funciona:
+
+### Email no se envía
+```bash
+# Verifica en logs de Replit:
+1. Busca "[RESEND]" para ver si se conectó
+2. Busca "[PASSWORD CHANGE]" o "[REGISTRATION EMAIL]"
+3. Verifica que RESEND_API_KEY esté configurado
+4. Verifica que el email "from" sea válido en Resend
+```
+
+### Usuario no puede hacer login después de cambiar contraseña
+```bash
+# Verifica en base de datos:
+1. failedLoginAttempts debe ser 0
+2. lockedUntil debe ser NULL
+3. passwordChangedAt debe tener timestamp reciente
+4. status debe ser 'active'
+```
+
+### Token de registro no funciona
+```bash
+# Verifica:
+1. Token está en la tabla distributors
+2. passwordResetExpires > fecha actual
+3. Status del usuario es 'pending'
+4. El token en URL coincide con el de BD
+```
+
+---
+
+## 📝 NOTAS FINALES
+
+- Mantén el estilo de código existente (TypeScript strict, async/await, try-catch)
+- Usa las mismas librerías ya instaladas (no agregues dependencias nuevas)
+- Respeta la estructura de carpetas actual
+- Sigue los patrones de naming del proyecto
+- Agrega comentarios solo donde la lógica no sea obvia
+
+**RECUERDA**: Prioriza que el código sea **robusto** (a prueba de fallos), **seguro** (protege datos de usuario), y **ágil** (fácil de mantener).
+
+---
+
+## ⚡ PROMPT CORTO PARA COPIAR/PEGAR EN REPLIT
+
+Si prefieres un prompt más conciso para Replit:
+
+```
+Implementa estas 3 mejoras en el sistema de autenticación:
+
+1. NUEVA FUNCIÓN en server/services/otp.ts:
+   - sendPasswordChangeEmail(email, metadata)
+   - Template HTML profesional con logo AIRpipe
+   - Notifica cambio exitoso de contraseña
+   - Incluye advertencia de seguridad
+
+2. MEJORA server/services/auth.ts changePassword():
+   - Línea 204: Agrega al .set() estos campos:
+     * failedLoginAttempts: 0
+     * lockedUntil: null
+   - Mantén passwordHash y passwordChangedAt
+
+3. MEJORA server/routes.ts POST /api/auth/change-password:
+   - Después de logAudit, llama sendPasswordChangeEmail()
+   - Wrap en try-catch (no debe fallar si email falla)
+   - Agrega logs con prefijo [AUTH]
+
+4. NUEVA FUNCIÓN en server/services/otp.ts:
+   - sendRegistrationEmail(email, token, userData, appUrl)
+   - Template de bienvenida con botón "Completar Registro"
+   - Link: ${appUrl}/complete-registration?token=${token}
+   - Indica expiración 7 días
+
+5. INTEGRA en server/services/accessRequests.ts approveAccessRequest():
+   - Antes del return (línea 139), llama sendRegistrationEmail()
+   - Usa try-catch
+   - No fallar si email falla
+
+IMPORTANTE:
+- Mantén robustez: operaciones NO deben fallar si emails fallan
+- Usa try-catch en todos los envíos de email
+- Logs descriptivos con prefijos claros
+- Templates HTML inline (no archivos externos)
+- Mantén estilo visual consistente con emails existentes
+```
+
+---
+
+**FIN DEL PROMPT**
+
+Este documento está diseñado para ser ejecutado por un LLM en Replit con máxima claridad y siguiendo tus principios de robustez, seguridad y agilidad.

@@ -1,0 +1,282 @@
+# 🚨 CORRECCIÓN V5 - PROBLEMAS VERIFICADOS CON EVIDENCIA
+
+## IMPORTANTE: Estas correcciones fueron verificadas el 2 Feb 2026 mediante testing real
+
+Los 4 problemas reportados **NO están corregidos**. Aquí está la evidencia:
+
+---
+
+## ❌ PROBLEMA 1: API Key OpenAI = "_DUMMY_API_KEY_"
+
+### Evidencia:
+```json
+{
+  "success": false,
+  "error": "401 Incorrect API key provided: _DUMMY_A***KEY_"
+}
+```
+
+### Solución EXACTA:
+
+1. Ve a **Replit Secrets** (candado en sidebar)
+2. Crea/Actualiza este secret:
+   - **Key**: `OPENAI_API_KEY`
+   - **Value**: Tu API key real de OpenAI (empieza con `sk-`)
+
+3. En el archivo que usa OpenAI (probablemente `server/services/openai.ts` o similar), asegura:
+
+```typescript
+const apiKey = process.env.AI_INTEGRATIONS_OPENAI_API_KEY || process.env.OPENAI_API_KEY;
+
+if (!apiKey || apiKey.includes('DUMMY')) {
+  throw new Error('OpenAI API key not configured');
+}
+```
+
+---
+
+## ❌ PROBLEMA 2: /admin/categorias muestra página en blanco
+
+### Evidencia:
+```javascript
+// URL: https://airpipe.replit.app/admin/categorias
+{
+  "bodyText": "",
+  "rootContent": ""  // VACÍO - no hay componente
+}
+```
+
+### Solución EXACTA:
+
+**Paso 1:** Crear archivo `client/src/pages/admin/CategoryManager.tsx`:
+
+```tsx
+import { useState, useEffect } from 'react';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { useToast } from '@/hooks/use-toast';
+
+interface Category {
+  id: number;
+  name: string;
+  description: string;
+  isVisible: boolean;
+}
+
+export default function CategoryManager() {
+  const [categories, setCategories] = useState<Category[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [searchTerm, setSearchTerm] = useState('');
+  const { toast } = useToast();
+
+  useEffect(() => {
+    fetchCategories();
+  }, []);
+
+  const fetchCategories = async () => {
+    try {
+      const res = await fetch('/api/categories/all');
+      const data = await res.json();
+      setCategories(data.categories || []);
+    } catch (error) {
+      toast({ title: 'Error', description: 'No se pudieron cargar las categorías', variant: 'destructive' });
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const toggleVisibility = async (id: number, currentVisibility: boolean) => {
+    try {
+      await fetch(`/api/categories/${id}/visibility`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ isVisible: !currentVisibility })
+      });
+      fetchCategories();
+      toast({ title: 'Éxito', description: 'Visibilidad actualizada' });
+    } catch (error) {
+      toast({ title: 'Error', description: 'No se pudo actualizar', variant: 'destructive' });
+    }
+  };
+
+  const filteredCategories = categories.filter(c =>
+    c.name.toLowerCase().includes(searchTerm.toLowerCase())
+  );
+
+  if (loading) {
+    return <div className="flex items-center justify-center h-64">Cargando...</div>;
+  }
+
+  return (
+    <div className="container mx-auto p-6">
+      <div className="flex justify-between items-center mb-6">
+        <h1 className="text-3xl font-bold">Gestión de Categorías</h1>
+        <Button>+ Nueva Categoría</Button>
+      </div>
+
+      <Input
+        placeholder="Buscar categorías..."
+        value={searchTerm}
+        onChange={(e) => setSearchTerm(e.target.value)}
+        className="mb-6 max-w-md"
+      />
+
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+        {filteredCategories.map((category) => (
+          <Card key={category.id}>
+            <CardHeader>
+              <CardTitle className="flex justify-between items-center">
+                {category.name}
+                <span className={`text-sm px-2 py-1 rounded ${category.isVisible ? 'bg-green-100 text-green-800' : 'bg-red-100 text-red-800'}`}>
+                  {category.isVisible ? 'Visible' : 'Oculta'}
+                </span>
+              </CardTitle>
+            </CardHeader>
+            <CardContent>
+              <p className="text-gray-600 mb-4">{category.description || 'Sin descripción'}</p>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => toggleVisibility(category.id, category.isVisible)}
+              >
+                {category.isVisible ? 'Ocultar' : 'Mostrar'}
+              </Button>
+            </CardContent>
+          </Card>
+        ))}
+      </div>
+
+      {filteredCategories.length === 0 && (
+        <p className="text-center text-gray-500 mt-8">No hay categorías</p>
+      )}
+    </div>
+  );
+}
+```
+
+**Paso 2:** Registrar la ruta en `client/src/App.tsx` o router principal:
+
+```tsx
+import CategoryManager from './pages/admin/CategoryManager';
+
+// En las rutas:
+<Route path="/admin/categorias" element={<CategoryManager />} />
+```
+
+---
+
+## ❌ PROBLEMA 3 y 4: Tabs Pre-Cotización y Chat IA VACÍOS
+
+### Evidencia:
+```javascript
+// TabPanels en /asistente:
+[
+  { index: 0, id: "sizing", textLength: 347 },      // ✅ OK
+  { index: 1, id: "prequote", textLength: 0 },     // ❌ VACÍO
+  { index: 2, id: "chat", textLength: 0 }          // ❌ VACÍO
+]
+```
+
+### Solución EXACTA:
+
+En el archivo `client/src/pages/FieldAssistant.tsx` (o donde estén los Tabs), busca los TabsContent y agrega contenido:
+
+```tsx
+<Tabs defaultValue="sizing">
+  <TabsList>
+    <TabsTrigger value="sizing">Dimensionamiento</TabsTrigger>
+    <TabsTrigger value="prequote">Pre-Cotización</TabsTrigger>
+    <TabsTrigger value="chat">Chat IA</TabsTrigger>
+  </TabsList>
+
+  {/* Tab 0: Sizing - YA EXISTE */}
+  <TabsContent value="sizing">
+    {/* Calculadora existente */}
+  </TabsContent>
+
+  {/* Tab 1: Pre-Cotización - AGREGAR ESTE CONTENIDO */}
+  <TabsContent value="prequote">
+    <Card>
+      <CardHeader>
+        <CardTitle>Pre-Cotización Rápida</CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        <div>
+          <label className="block text-sm font-medium mb-2">Diámetro Nominal</label>
+          <select className="w-full p-2 border rounded">
+            <option value="">Seleccionar DN...</option>
+            <option value="DN20">DN20</option>
+            <option value="DN25">DN25</option>
+            <option value="DN32">DN32</option>
+            <option value="DN40">DN40</option>
+            <option value="DN50">DN50</option>
+            <option value="DN63">DN63</option>
+            <option value="DN75">DN75</option>
+            <option value="DN90">DN90</option>
+            <option value="DN110">DN110</option>
+          </select>
+        </div>
+        <div>
+          <label className="block text-sm font-medium mb-2">Longitud (metros)</label>
+          <Input type="number" placeholder="Ej: 100" />
+        </div>
+        <Button className="w-full">Buscar Productos</Button>
+      </CardContent>
+    </Card>
+  </TabsContent>
+
+  {/* Tab 2: Chat IA - AGREGAR ESTE CONTENIDO */}
+  <TabsContent value="chat">
+    <Card>
+      <CardHeader>
+        <CardTitle>Chat con IA</CardTitle>
+      </CardHeader>
+      <CardContent>
+        <div className="h-64 border rounded p-4 mb-4 overflow-y-auto bg-gray-50">
+          <p className="text-gray-500">Escribe tu consulta sobre productos AIRpipe...</p>
+        </div>
+        <div className="flex gap-2">
+          <Input placeholder="¿Qué tubería necesito para...?" className="flex-1" />
+          <Button>Enviar</Button>
+        </div>
+      </CardContent>
+    </Card>
+  </TabsContent>
+</Tabs>
+```
+
+---
+
+## ✅ VERIFICACIÓN POST-CORRECCIÓN
+
+Después de aplicar las correcciones, verifica:
+
+1. **Chat API**: `curl -X POST https://airpipe.replit.app/api/chat -H "Content-Type: application/json" -d '{"message":"test"}'`
+   - ✅ Esperado: Respuesta sin error 401
+
+2. **/admin/categorias**: Navegar a la URL
+   - ✅ Esperado: Ver "Gestión de Categorías" con lista de categorías
+
+3. **Tab Pre-Cotización**: Click en tab "Pre-Cotización"
+   - ✅ Esperado: Ver formulario con selector DN y campo longitud
+
+4. **Tab Chat IA**: Click en tab "Chat IA"
+   - ✅ Esperado: Ver área de chat con input y botón enviar
+
+---
+
+## RESUMEN DE ARCHIVOS A MODIFICAR
+
+| Archivo | Acción |
+|---------|--------|
+| Replit Secrets | Agregar OPENAI_API_KEY real |
+| `client/src/pages/admin/CategoryManager.tsx` | CREAR archivo completo |
+| `client/src/App.tsx` (o router) | Agregar ruta /admin/categorias |
+| `client/src/pages/FieldAssistant.tsx` | Agregar contenido a TabsContent prequote y chat |
+
+---
+
+**Fecha del test**: 2 Febrero 2026
+**Rating actual**: 5/10
+**Rating esperado después de fix**: 9/10

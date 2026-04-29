@@ -1,0 +1,144 @@
+# 🎯 CORRECCIÓN V11 - FEATURE FLAGS Y RUTA CATEGORÍAS
+
+## ✅ CORREGIDO: Chat API funciona
+
+## ❌ PROBLEMA 1: Feature Flags deshabilitados
+
+### Diagnóstico:
+En `assistant/index.tsx` los tabs están condicionados:
+```tsx
+{features?.showPrequoteForm && (<TabsContent value="prequote">...)}
+{features?.showChat && (<TabsContent value="chat">...)}
+```
+
+**Resultado actual**: `features?.showPrequoteForm` y `features?.showChat` retornan `false/undefined`, por lo que los TabsContent NO se renderizan.
+
+### Solución A: Habilitar features en la configuración
+
+Buscar dónde se definen los features (posiblemente en un contexto, hook, o configuración):
+
+```bash
+grep -rn "showPrequoteForm\|showChat\|showSizingForm" client/src/
+```
+
+Luego establecer:
+```typescript
+const features = {
+  showSizingForm: true,
+  showPrequoteForm: true,  // CAMBIAR A TRUE
+  showChat: true           // CAMBIAR A TRUE
+};
+```
+
+### Solución B: Remover condicionales (más simple)
+
+En `client/src/pages/assistant/index.tsx`, cambiar de:
+```tsx
+{features?.showPrequoteForm && (
+  <TabsContent value="prequote" className="mt-6">
+    <PrequoteGenerator />
+  </TabsContent>
+)}
+```
+
+A (sin condicional):
+```tsx
+<TabsContent value="prequote" className="mt-6">
+  <PrequoteGenerator />
+</TabsContent>
+```
+
+Lo mismo para Chat:
+```tsx
+<TabsContent value="chat" className="mt-6">
+  <ChatInterface />
+</TabsContent>
+```
+
+---
+
+## ❌ PROBLEMA 2: /admin/categorias no renderiza
+
+### Diagnóstico:
+- La ruta existe en App.tsx línea 258
+- El componente `AdminCategoriesPage` existe
+- Pero `rootContent: 0` - nada se renderiza
+
+### Posibles causas:
+
+**A) ProtectedRoute bloquea el acceso:**
+```tsx
+<Route path="/admin/categorias">
+  <ProtectedRoute>  {/* ¿Está retornando null? */}
+    ...
+  </ProtectedRoute>
+</Route>
+```
+
+Verificar que el usuario actual tenga permisos de admin.
+
+**B) El componente retorna null:**
+Verificar que `AdminCategoriesPage` no tenga una condición que retorne null:
+```bash
+grep -n "return null" client/src/pages/admin/categories.tsx
+```
+
+**C) Error silencioso:**
+Agregar logs temporales:
+```tsx
+export default function AdminCategoriesPage() {
+  console.log("AdminCategoriesPage rendering"); // DEBUG
+  // ...
+}
+```
+
+### Verificación:
+```bash
+# Ver si hay condiciones de retorno temprano
+grep -B5 "return null\|return <>\|return (" client/src/pages/admin/categories.tsx | head -30
+```
+
+---
+
+## 🔧 COMANDOS DE DIAGNÓSTICO
+
+```bash
+# 1. Encontrar dónde se definen los feature flags
+grep -rn "showPrequoteForm" client/src/
+
+# 2. Ver el hook o contexto de features
+grep -rn "useFeatures\|FeatureContext\|features =" client/src/
+
+# 3. Ver ProtectedRoute
+grep -A10 "ProtectedRoute" client/src/components/
+
+# 4. Ver inicio de AdminCategoriesPage
+head -50 client/src/pages/admin/categories.tsx
+```
+
+---
+
+## ✅ SOLUCIÓN RÁPIDA RECOMENDADA
+
+**Para los Tabs** - En `assistant/index.tsx`, remover los condicionales `features?.`:
+
+```tsx
+// ANTES:
+{features?.showPrequoteForm && (<TabsContent value="prequote">...)}
+
+// DESPUÉS:
+<TabsContent value="prequote" className="mt-6">
+  <PrequoteGenerator />
+</TabsContent>
+
+<TabsContent value="chat" className="mt-6">
+  <ChatInterface />
+</TabsContent>
+```
+
+**Para Categorías** - Verificar permisos del usuario o agregar logs para debug.
+
+---
+
+**Fecha**: 3 Feb 2026
+**Progreso**: 1/4 issues corregidos

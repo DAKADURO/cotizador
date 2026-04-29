@@ -1,0 +1,1874 @@
+# PROMPT PARA REPLIT - FASE 2: MEJORAS UX + GUARDRAILS
+
+## CONTEXTO
+
+Continuamos con el sistema **AIRpipe - Asistente de Campo**. La Fase 1 implementó:
+- ✅ Formularios de sizing y pre-cotización
+- ✅ Chat básico con GPT-4o-mini
+- ✅ API endpoints funcionando
+- ✅ UI con 4 tabs
+
+**Fase 2 agrega:**
+1. **Chat inteligente** que extrae datos de lenguaje natural para sizing/cotización
+2. **Guardrails** para validación y control de costos
+3. **Histórico de conversaciones** persistente
+4. **Compartir cotizaciones** vía WhatsApp/Email
+5. **Upgrade a GPT-4o** para mejor razonamiento
+6. **Cache de respuestas** frecuentes
+
+---
+
+## TAREA 1: ACTUALIZAR FEATURE FLAGS
+
+Modificar `server/config/features.ts`:
+
+```typescript
+// server/config/features.ts
+
+export const FEATURES = {
+  // ═══════════════════════════════════════════════════════════════
+  // FASE 2: Mejoras UX + Guardrails
+  // ═══════════════════════════════════════════════════════════════
+
+  // UI
+  SHOW_CHAT_TAB: true,
+  SHOW_SIZING_FORM: true,
+  SHOW_PREQUOTE_FORM: true,
+  SHOW_DOCS_SEARCH: true,
+
+  // LLM - FASE 2: Activar extracción de datos
+  USE_LLM_FOR_CHAT: true,
+  USE_LLM_FOR_SIZING: true,      // ✅ NUEVO: Chat puede hacer sizing
+  USE_LLM_FOR_PREQUOTE: true,    // ✅ NUEVO: Chat puede cotizar
+
+  // Guardrails - FASE 2: Activar
+  STRICT_GUARDRAILS: true,       // ✅ NUEVO: Validación estricta
+  TOKEN_BUDGETING: true,         // ✅ NUEVO: Control de tokens
+  MAX_TOKENS_PER_REQUEST: 2000,
+  MAX_REQUESTS_PER_MINUTE: 20,
+
+  // Cache - FASE 2: Activar
+  USE_RESPONSE_CACHE: true,      // ✅ NUEVO: Cache de respuestas
+  CACHE_TTL_MINUTES: 30,
+
+  // Histórico - FASE 2: Activar
+  SAVE_CONVERSATION_HISTORY: true, // ✅ NUEVO: Guardar chats
+
+  // Compartir - FASE 2: Activar
+  ENABLE_SHARE_QUOTE: true,      // ✅ NUEVO: Compartir cotizaciones
+
+  // Multi-LLM (Fase 3+)
+  MULTI_LLM_ENABLED: false,
+
+  // RAG (Fase 3+)
+  USE_RAG: false,
+};
+
+// Configuración de LLM
+export const LLM_CONFIG = {
+  model: 'gpt-4o',              // ✅ UPGRADE: De gpt-4o-mini a gpt-4o
+  maxTokens: 2000,
+  temperature: 0.7,
+  // Costos aproximados por 1K tokens
+  costs: {
+    input: 0.0025,   // $2.50 / 1M tokens
+    output: 0.01     // $10 / 1M tokens
+  }
+};
+
+export function isFeatureEnabled(feature: keyof typeof FEATURES): boolean {
+  return FEATURES[feature] === true;
+}
+```
+
+---
+
+## TAREA 2: SISTEMA DE GUARDRAILS
+
+Crear archivo `server/services/llm/guardrails.ts`:
+
+```typescript
+// server/services/llm/guardrails.ts
+
+import { FEATURES, LLM_CONFIG } from '../../config/features';
+
+interface ValidationResult {
+  valid: boolean;
+  sanitizedInput?: string;
+  error?: string;
+  warnings?: string[];
+}
+
+interface UsageTracker {
+  userId: string;
+  requestCount: number;
+  tokenCount: number;
+  lastReset: Date;
+  costEstimate: number;
+}
+
+// Cache simple en memoria (usar Redis en producción)
+const usageTrackers = new Map<string, UsageTracker>();
+const responseCache = new Map<string, { response: any; timestamp: number }>();
+
+/**
+ * Valida y sanitiza el input del usuario
+ */
+export function validateInput(input: string): ValidationResult {
+  const warnings: string[] = [];
+
+  // 1. Verificar longitud
+  if (input.length > 2000) {
+    return {
+      valid: false,
+      error: 'El mensaje es demasiado largo. Máximo 2000 caracteres.'
+    };
+  }
+
+  if (input.length < 2) {
+    return {
+      valid: false,
+      error: 'El mensaje es demasiado corto.'
+    };
+  }
+
+  // 2. Sanitizar input
+  let sanitized = input
+    .trim()
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '') // Remover caracteres de control
+    .replace(/\s+/g, ' '); // Normalizar espacios
+
+  // 3. Detectar intentos de prompt injection
+  const injectionPatterns = [
+    /ignore\s+(previous|all)\s+instructions/i,
+    /you\s+are\s+now/i,
+    /forget\s+everything/i,
+    /new\s+instructions/i,
+    /system\s*:\s*/i,
+    /\[INST\]/i,
+    /<\|im_start\|>/i
+  ];
+
+  for (const pattern of injectionPatterns) {
+    if (pattern.test(sanitized)) {
+      warnings.push('Se detectó un patrón sospechoso y fue filtrado.');
+      sanitized = sanitized.replace(pattern, '[FILTERED]');
+    }
+  }
+
+  // 4. Verificar contenido relacionado con AIRpipe
+  const airpipeKeywords = [
+    'tubería', 'tubo', 'pipe', 'airpipe',
+    'diámetro', 'dn', 'pulgada',
+    'presión', 'psi', 'bar',
+    'flujo', 'scfm', 'cfm',
+    'cotización', 'cotizar', 'precio',
+    'sizing', 'dimensionar', 'dimensionamiento',
+    'codo', 'tee', 'válvula', 'conector',
+    'instalación', 'aire comprimido',
+    'aluminio', 'fitting', 'accesorio'
+  ];
+
+  const hasRelevantContent = airpipeKeywords.some(kw =>
+    sanitized.toLowerCase().includes(kw)
+  );
+
+  if (!hasRelevantContent && sanitized.length > 50) {
+    warnings.push('La pregunta parece no estar relacionada con AIRpipe.');
+  }
+
+  return {
+    valid: true,
+    sanitizedInput: sanitized,
+    warnings: warnings.length > 0 ? warnings : undefined
+  };
+}
+
+/**
+ * Valida la respuesta del LLM antes de enviarla
+ */
+export function validateOutput(output: string): ValidationResult {
+  const warnings: string[] = [];
+
+  // 1. Verificar que no revele información sensible
+  const sensitivePatterns = [
+    /api[_-]?key/i,
+    /password/i,
+    /secret/i,
+    /token.*=.*[a-zA-Z0-9]{20,}/i,
+    /sk-[a-zA-Z0-9]{20,}/i  // OpenAI key pattern
+  ];
+
+  for (const pattern of sensitivePatterns) {
+    if (pattern.test(output)) {
+      return {
+        valid: false,
+        error: 'La respuesta contiene información sensible.'
+      };
+    }
+  }
+
+  // 2. Verificar longitud razonable
+  if (output.length > 10000) {
+    warnings.push('La respuesta fue truncada por ser muy larga.');
+    return {
+      valid: true,
+      sanitizedInput: output.substring(0, 10000) + '...',
+      warnings
+    };
+  }
+
+  return { valid: true, sanitizedInput: output };
+}
+
+/**
+ * Rate limiting por usuario
+ */
+export function checkRateLimit(userId: string): { allowed: boolean; waitSeconds?: number } {
+  if (!FEATURES.STRICT_GUARDRAILS) {
+    return { allowed: true };
+  }
+
+  const now = new Date();
+  let tracker = usageTrackers.get(userId);
+
+  // Reset cada minuto
+  if (!tracker || (now.getTime() - tracker.lastReset.getTime()) > 60000) {
+    tracker = {
+      userId,
+      requestCount: 0,
+      tokenCount: 0,
+      lastReset: now,
+      costEstimate: 0
+    };
+  }
+
+  tracker.requestCount++;
+  usageTrackers.set(userId, tracker);
+
+  if (tracker.requestCount > FEATURES.MAX_REQUESTS_PER_MINUTE) {
+    const waitSeconds = Math.ceil((60000 - (now.getTime() - tracker.lastReset.getTime())) / 1000);
+    return { allowed: false, waitSeconds };
+  }
+
+  return { allowed: true };
+}
+
+/**
+ * Tracking de uso de tokens
+ */
+export function trackTokenUsage(userId: string, inputTokens: number, outputTokens: number): void {
+  const tracker = usageTrackers.get(userId);
+  if (tracker) {
+    tracker.tokenCount += inputTokens + outputTokens;
+    tracker.costEstimate +=
+      (inputTokens * LLM_CONFIG.costs.input / 1000) +
+      (outputTokens * LLM_CONFIG.costs.output / 1000);
+    usageTrackers.set(userId, tracker);
+  }
+}
+
+/**
+ * Cache de respuestas frecuentes
+ */
+export function getCachedResponse(query: string): any | null {
+  if (!FEATURES.USE_RESPONSE_CACHE) return null;
+
+  const normalizedQuery = query.toLowerCase().trim();
+  const cached = responseCache.get(normalizedQuery);
+
+  if (cached) {
+    const ageMinutes = (Date.now() - cached.timestamp) / 60000;
+    if (ageMinutes < FEATURES.CACHE_TTL_MINUTES) {
+      return cached.response;
+    }
+    responseCache.delete(normalizedQuery);
+  }
+
+  return null;
+}
+
+export function setCachedResponse(query: string, response: any): void {
+  if (!FEATURES.USE_RESPONSE_CACHE) return;
+
+  const normalizedQuery = query.toLowerCase().trim();
+  responseCache.set(normalizedQuery, {
+    response,
+    timestamp: Date.now()
+  });
+
+  // Limpiar cache si tiene más de 1000 entries
+  if (responseCache.size > 1000) {
+    const oldestKey = responseCache.keys().next().value;
+    responseCache.delete(oldestKey);
+  }
+}
+
+/**
+ * Obtener estadísticas de uso
+ */
+export function getUsageStats(userId: string): UsageTracker | null {
+  return usageTrackers.get(userId) || null;
+}
+
+export const guardrailsService = {
+  validateInput,
+  validateOutput,
+  checkRateLimit,
+  trackTokenUsage,
+  getCachedResponse,
+  setCachedResponse,
+  getUsageStats
+};
+```
+
+---
+
+## TAREA 3: HISTÓRICO DE CONVERSACIONES
+
+Crear migración de base de datos:
+
+```sql
+-- Ejecutar en la base de datos
+CREATE TABLE IF NOT EXISTS chat_conversations (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID REFERENCES distributors(id) ON DELETE CASCADE,
+  title VARCHAR(255),
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  is_active BOOLEAN DEFAULT true,
+  metadata JSONB DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  conversation_id UUID REFERENCES chat_conversations(id) ON DELETE CASCADE,
+  role VARCHAR(20) NOT NULL CHECK (role IN ('user', 'assistant', 'system')),
+  content TEXT NOT NULL,
+  tool_calls JSONB,
+  tool_results JSONB,
+  tokens_used INTEGER,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX idx_chat_conversations_user ON chat_conversations(user_id);
+CREATE INDEX idx_chat_messages_conversation ON chat_messages(conversation_id);
+CREATE INDEX idx_chat_messages_created ON chat_messages(created_at);
+```
+
+Crear servicio `server/services/chat/history.ts`:
+
+```typescript
+// server/services/chat/history.ts
+
+import { db } from '../../db';
+
+interface Message {
+  id?: string;
+  role: 'user' | 'assistant' | 'system';
+  content: string;
+  toolCalls?: any;
+  toolResults?: any;
+  tokensUsed?: number;
+  createdAt?: Date;
+}
+
+interface Conversation {
+  id: string;
+  userId: string;
+  title: string;
+  createdAt: Date;
+  updatedAt: Date;
+  isActive: boolean;
+  messages?: Message[];
+}
+
+/**
+ * Crear nueva conversación
+ */
+export async function createConversation(userId: string, title?: string): Promise<Conversation> {
+  const result = await db.query(
+    `INSERT INTO chat_conversations (user_id, title)
+     VALUES ($1, $2)
+     RETURNING *`,
+    [userId, title || 'Nueva conversación']
+  );
+  return mapConversation(result.rows[0]);
+}
+
+/**
+ * Obtener conversaciones de un usuario
+ */
+export async function getConversations(userId: string, limit = 20): Promise<Conversation[]> {
+  const result = await db.query(
+    `SELECT c.*,
+            (SELECT content FROM chat_messages WHERE conversation_id = c.id ORDER BY created_at DESC LIMIT 1) as last_message
+     FROM chat_conversations c
+     WHERE c.user_id = $1 AND c.is_active = true
+     ORDER BY c.updated_at DESC
+     LIMIT $2`,
+    [userId, limit]
+  );
+  return result.rows.map(mapConversation);
+}
+
+/**
+ * Obtener una conversación con sus mensajes
+ */
+export async function getConversationWithMessages(conversationId: string): Promise<Conversation | null> {
+  const convResult = await db.query(
+    'SELECT * FROM chat_conversations WHERE id = $1',
+    [conversationId]
+  );
+
+  if (convResult.rows.length === 0) return null;
+
+  const messagesResult = await db.query(
+    `SELECT * FROM chat_messages
+     WHERE conversation_id = $1
+     ORDER BY created_at ASC`,
+    [conversationId]
+  );
+
+  const conversation = mapConversation(convResult.rows[0]);
+  conversation.messages = messagesResult.rows.map(mapMessage);
+
+  return conversation;
+}
+
+/**
+ * Agregar mensaje a una conversación
+ */
+export async function addMessage(
+  conversationId: string,
+  message: Omit<Message, 'id' | 'createdAt'>
+): Promise<Message> {
+  const result = await db.query(
+    `INSERT INTO chat_messages (conversation_id, role, content, tool_calls, tool_results, tokens_used)
+     VALUES ($1, $2, $3, $4, $5, $6)
+     RETURNING *`,
+    [
+      conversationId,
+      message.role,
+      message.content,
+      message.toolCalls ? JSON.stringify(message.toolCalls) : null,
+      message.toolResults ? JSON.stringify(message.toolResults) : null,
+      message.tokensUsed || null
+    ]
+  );
+
+  // Actualizar título si es el primer mensaje del usuario
+  if (message.role === 'user') {
+    await db.query(
+      `UPDATE chat_conversations
+       SET updated_at = CURRENT_TIMESTAMP,
+           title = CASE
+             WHEN title = 'Nueva conversación'
+             THEN LEFT($2, 50)
+             ELSE title
+           END
+       WHERE id = $1`,
+      [conversationId, message.content]
+    );
+  }
+
+  return mapMessage(result.rows[0]);
+}
+
+/**
+ * Eliminar conversación (soft delete)
+ */
+export async function deleteConversation(conversationId: string, userId: string): Promise<boolean> {
+  const result = await db.query(
+    `UPDATE chat_conversations
+     SET is_active = false, updated_at = CURRENT_TIMESTAMP
+     WHERE id = $1 AND user_id = $2`,
+    [conversationId, userId]
+  );
+  return result.rowCount > 0;
+}
+
+/**
+ * Obtener historial reciente para contexto del LLM
+ */
+export async function getRecentContext(conversationId: string, limit = 10): Promise<Message[]> {
+  const result = await db.query(
+    `SELECT role, content FROM chat_messages
+     WHERE conversation_id = $1
+     ORDER BY created_at DESC
+     LIMIT $2`,
+    [conversationId, limit]
+  );
+  return result.rows.reverse().map(row => ({
+    role: row.role,
+    content: row.content
+  }));
+}
+
+// Mappers
+function mapConversation(row: any): Conversation {
+  return {
+    id: row.id,
+    userId: row.user_id,
+    title: row.title,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    isActive: row.is_active
+  };
+}
+
+function mapMessage(row: any): Message {
+  return {
+    id: row.id,
+    role: row.role,
+    content: row.content,
+    toolCalls: row.tool_calls,
+    toolResults: row.tool_results,
+    tokensUsed: row.tokens_used,
+    createdAt: row.created_at
+  };
+}
+
+export const historyService = {
+  createConversation,
+  getConversations,
+  getConversationWithMessages,
+  addMessage,
+  deleteConversation,
+  getRecentContext
+};
+```
+
+---
+
+## TAREA 4: ACTUALIZAR SERVICIO DE CHAT
+
+Modificar `server/services/llm/chat.ts`:
+
+```typescript
+// server/services/llm/chat.ts - ACTUALIZADO FASE 2
+
+import OpenAI from 'openai';
+import { sizingService } from '../sizing/calculator';
+import { prequoteService } from '../prequote/generator';
+import { guardrailsService } from './guardrails';
+import { historyService } from '../chat/history';
+import { FEATURES, LLM_CONFIG } from '../../config/features';
+
+const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+
+const SYSTEM_PROMPT = `Eres el Asistente Técnico de AIRpipe, especializado en sistemas de tubería de aluminio para aire comprimido y gases inertes.
+
+**Tu rol:**
+- Ayudar a vendedores en campo con dimensionamiento y cotizaciones
+- Responder preguntas técnicas sobre productos AIRpipe
+- Ser conciso, profesional y amigable
+- SIEMPRE usar las herramientas disponibles para cálculos y cotizaciones
+
+**Especificaciones AIRpipe:**
+- Diámetros: DN20 (3/4"), DN25 (1"), DN40 (1-1/2"), DN50 (2"), DN63 (2-1/2"), DN80 (3"), DN100 (4"), DN150 (6"), DN200 (8")
+- Presión máxima: 232 PSI (DN20-DN150), 188 PSI (DN200)
+- Temperatura: -4°F a +176°F (-20°C a +80°C)
+- Material: Aluminio marino 6063-T5
+- Certificaciones: ISO 8573-1 Clase 1.1.1, ISO 9001, FDA, CE
+- Garantía: 10 años
+- Longitud por tramo: 5.8 metros
+
+**Conversiones útiles:**
+- 1 m³/min ≈ 35.3 SCFM
+- 1 bar ≈ 14.5 PSI
+- 1 pie ≈ 0.3048 metros
+
+**IMPORTANTE - Extracción de datos:**
+Cuando el usuario describe un proyecto en lenguaje natural, extrae los datos y usa las herramientas:
+- "Tengo 200 metros de tubería con 180 CFM a 100 PSI" → usa calculate_sizing
+- "Necesito cotizar 150m de DN50 con 4 codos" → usa generate_prequote
+- Si faltan datos, pregunta específicamente qué necesitas
+
+**Cuando te pidan dimensionar:**
+Usa la herramienta calculate_sizing. Necesitas:
+- systemLengthM: Longitud total en metros
+- flowScfm: Flujo en SCFM
+- pressurePsi: Presión en PSI
+- systemType: "closed_loop" o "linear"
+
+**Cuando te pidan cotizar:**
+Usa la herramienta generate_prequote. Necesitas:
+- pipeDiameterDn: Diámetro (20,25,40,50,63,80,100,150,200)
+- totalLengthM: Longitud total
+- Componentes opcionales: codos, tees, válvulas, etc.
+
+**Responde siempre en español. Sé breve pero informativo.**`;
+
+const TOOLS: OpenAI.Chat.ChatCompletionTool[] = [
+  {
+    type: 'function',
+    function: {
+      name: 'calculate_sizing',
+      description: 'Calcula el diámetro óptimo de tubería AIRpipe basado en longitud, flujo y presión. Usa esta herramienta siempre que el usuario pregunte sobre qué diámetro usar o dimensionamiento.',
+      parameters: {
+        type: 'object',
+        properties: {
+          systemLengthM: {
+            type: 'number',
+            description: 'Longitud total del sistema en metros. Si el usuario da pies, convierte: pies * 0.3048'
+          },
+          flowScfm: {
+            type: 'number',
+            description: 'Flujo de aire requerido en SCFM. Si da m³/min, convierte: m³/min * 35.3'
+          },
+          pressurePsi: {
+            type: 'number',
+            description: 'Presión de trabajo en PSI. Si da bar, convierte: bar * 14.5'
+          },
+          systemType: {
+            type: 'string',
+            enum: ['closed_loop', 'linear'],
+            description: 'closed_loop para sistemas en anillo/loop, linear para líneas rectas con un solo sentido de flujo'
+          }
+        },
+        required: ['systemLengthM', 'flowScfm', 'pressurePsi', 'systemType']
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'generate_prequote',
+      description: 'Genera una pre-cotización con lista de materiales y precios. Usa esta herramienta cuando el usuario pida cotizar o precios.',
+      parameters: {
+        type: 'object',
+        properties: {
+          pipeDiameterDn: {
+            type: 'integer',
+            enum: [20, 25, 40, 50, 63, 80, 100, 150, 200],
+            description: 'Diámetro nominal de la tubería'
+          },
+          totalLengthM: {
+            type: 'number',
+            description: 'Longitud total de tubería en metros'
+          },
+          num90Elbows: { type: 'integer', description: 'Cantidad de codos 90°', default: 0 },
+          num45Elbows: { type: 'integer', description: 'Cantidad de codos 45°', default: 0 },
+          numTees: { type: 'integer', description: 'Cantidad de tees', default: 0 },
+          numQuickDrops: { type: 'integer', description: 'Cantidad de puntos de uso (quick drops/bajadas)', default: 0 },
+          numBallValves: { type: 'integer', description: 'Cantidad de válvulas de bola', default: 0 },
+          numEndCaps: { type: 'integer', description: 'Cantidad de tapas', default: 2 },
+          includeInstallation: { type: 'boolean', description: 'Incluir estimado de instalación', default: false },
+          clientName: { type: 'string', description: 'Nombre del cliente (opcional)' },
+          projectName: { type: 'string', description: 'Nombre del proyecto (opcional)' }
+        },
+        required: ['pipeDiameterDn', 'totalLengthM']
+      }
+    }
+  }
+];
+
+interface ChatRequest {
+  message: string;
+  conversationId?: string;
+  userId: string;
+}
+
+interface ChatResponse {
+  message: string;
+  conversationId: string;
+  toolResults?: any[];
+  usage?: {
+    inputTokens: number;
+    outputTokens: number;
+    cached: boolean;
+  };
+  warnings?: string[];
+}
+
+export async function chat(request: ChatRequest): Promise<ChatResponse> {
+  const { message, userId } = request;
+  let { conversationId } = request;
+
+  // 1. Validar input
+  const inputValidation = guardrailsService.validateInput(message);
+  if (!inputValidation.valid) {
+    throw new Error(inputValidation.error);
+  }
+
+  // 2. Rate limiting
+  const rateCheck = guardrailsService.checkRateLimit(userId);
+  if (!rateCheck.allowed) {
+    throw new Error(`Demasiadas solicitudes. Espera ${rateCheck.waitSeconds} segundos.`);
+  }
+
+  // 3. Verificar cache
+  const cachedResponse = guardrailsService.getCachedResponse(message);
+  if (cachedResponse) {
+    return {
+      ...cachedResponse,
+      usage: { inputTokens: 0, outputTokens: 0, cached: true }
+    };
+  }
+
+  // 4. Crear o recuperar conversación
+  if (!conversationId) {
+    const conversation = await historyService.createConversation(userId);
+    conversationId = conversation.id;
+  }
+
+  // 5. Obtener historial de contexto
+  const history = await historyService.getRecentContext(conversationId, 10);
+
+  // 6. Guardar mensaje del usuario
+  await historyService.addMessage(conversationId, {
+    role: 'user',
+    content: inputValidation.sanitizedInput!
+  });
+
+  try {
+    // 7. Primera llamada al LLM
+    const response = await openai.chat.completions.create({
+      model: LLM_CONFIG.model,
+      messages: [
+        { role: 'system', content: SYSTEM_PROMPT },
+        ...history.map(m => ({ role: m.role as any, content: m.content })),
+        { role: 'user', content: inputValidation.sanitizedInput! }
+      ],
+      tools: TOOLS,
+      tool_choice: 'auto',
+      max_tokens: LLM_CONFIG.maxTokens,
+      temperature: LLM_CONFIG.temperature
+    });
+
+    const assistantMessage = response.choices[0].message;
+    let finalContent = assistantMessage.content || '';
+    const toolResults: any[] = [];
+
+    // 8. Si hay tool calls, ejecutarlas
+    if (assistantMessage.tool_calls && assistantMessage.tool_calls.length > 0) {
+      const toolMessages: any[] = [];
+
+      for (const toolCall of assistantMessage.tool_calls) {
+        const args = JSON.parse(toolCall.function.arguments);
+        let result: any;
+
+        if (toolCall.function.name === 'calculate_sizing') {
+          result = sizingService.calculate(args);
+        } else if (toolCall.function.name === 'generate_prequote') {
+          result = await prequoteService.generate(args);
+        }
+
+        toolResults.push({ tool: toolCall.function.name, args, result });
+        toolMessages.push({
+          role: 'tool',
+          tool_call_id: toolCall.id,
+          content: JSON.stringify(result)
+        });
+      }
+
+      // Segunda llamada con resultados
+      const finalResponse = await openai.chat.completions.create({
+        model: LLM_CONFIG.model,
+        messages: [
+          { role: 'system', content: SYSTEM_PROMPT },
+          ...history.map(m => ({ role: m.role as any, content: m.content })),
+          { role: 'user', content: inputValidation.sanitizedInput! },
+          assistantMessage,
+          ...toolMessages
+        ],
+        max_tokens: LLM_CONFIG.maxTokens,
+        temperature: LLM_CONFIG.temperature
+      });
+
+      finalContent = finalResponse.choices[0].message.content || 'Proceso completado.';
+    }
+
+    // 9. Validar output
+    const outputValidation = guardrailsService.validateOutput(finalContent);
+    if (!outputValidation.valid) {
+      finalContent = 'Lo siento, hubo un problema al generar la respuesta. Por favor, intenta de nuevo.';
+    }
+
+    // 10. Guardar respuesta del asistente
+    const inputTokens = response.usage?.prompt_tokens || 0;
+    const outputTokens = response.usage?.completion_tokens || 0;
+
+    await historyService.addMessage(conversationId, {
+      role: 'assistant',
+      content: finalContent,
+      toolCalls: toolResults.length > 0 ? toolResults : undefined,
+      tokensUsed: inputTokens + outputTokens
+    });
+
+    // 11. Track usage
+    guardrailsService.trackTokenUsage(userId, inputTokens, outputTokens);
+
+    // 12. Cache response si no usó herramientas
+    if (toolResults.length === 0) {
+      guardrailsService.setCachedResponse(message, {
+        message: finalContent,
+        conversationId
+      });
+    }
+
+    return {
+      message: finalContent,
+      conversationId,
+      toolResults: toolResults.length > 0 ? toolResults : undefined,
+      usage: { inputTokens, outputTokens, cached: false },
+      warnings: inputValidation.warnings
+    };
+
+  } catch (error) {
+    console.error('Chat error:', error);
+    throw error;
+  }
+}
+
+export const chatService = { chat };
+```
+
+---
+
+## TAREA 5: SERVICIO PARA COMPARTIR COTIZACIONES
+
+Crear archivo `server/services/share/quote-share.ts`:
+
+```typescript
+// server/services/share/quote-share.ts
+
+interface ShareOptions {
+  quoteData: any;
+  recipientEmail?: string;
+  recipientPhone?: string;
+  senderName: string;
+  senderCompany: string;
+  customMessage?: string;
+}
+
+interface ShareResult {
+  success: boolean;
+  method: 'email' | 'whatsapp' | 'link';
+  shareUrl?: string;
+  error?: string;
+}
+
+/**
+ * Genera un resumen de la cotización para compartir
+ */
+function generateQuoteSummary(quoteData: any): string {
+  const items = quoteData.items || [];
+  const summary = quoteData.summary || {};
+
+  let text = `📋 *Pre-Cotización AIRpipe*\n`;
+  text += `N°: ${quoteData.quoteNumber}\n`;
+  text += `Fecha: ${new Date(quoteData.createdAt).toLocaleDateString('es-MX')}\n\n`;
+
+  if (quoteData.metadata?.projectName) {
+    text += `📍 Proyecto: ${quoteData.metadata.projectName}\n`;
+  }
+  if (quoteData.metadata?.clientName) {
+    text += `👤 Cliente: ${quoteData.metadata.clientName}\n`;
+  }
+
+  text += `\n*Especificaciones:*\n`;
+  text += `• Diámetro: ${quoteData.specifications?.pipeDiameter}\n`;
+  text += `• Longitud: ${quoteData.specifications?.totalLengthM}m\n`;
+  text += `• Tramos: ${quoteData.specifications?.numSections}\n\n`;
+
+  text += `*Resumen de materiales:*\n`;
+  items.slice(0, 5).forEach((item: any) => {
+    text += `• ${item.quantity} ${item.unit} ${item.description}\n`;
+  });
+  if (items.length > 5) {
+    text += `... y ${items.length - 5} items más\n`;
+  }
+
+  text += `\n*Totales:*\n`;
+  text += `Subtotal: $${summary.subtotal?.toLocaleString()} ${summary.currency}\n`;
+  if (summary.discountPercent > 0) {
+    text += `Descuento (${summary.discountPercent}%): -$${summary.discountAmount?.toLocaleString()}\n`;
+  }
+  text += `*TOTAL: $${summary.total?.toLocaleString()} ${summary.currency}*\n\n`;
+
+  text += `⏰ Vigencia: ${quoteData.metadata?.validityDays || 15} días\n`;
+  text += `📞 Cotización sujeta a verificación en sitio\n`;
+
+  return text;
+}
+
+/**
+ * Genera URL de WhatsApp con el mensaje
+ */
+export function generateWhatsAppUrl(options: ShareOptions): ShareResult {
+  try {
+    const { quoteData, recipientPhone, senderName, senderCompany, customMessage } = options;
+
+    let message = generateQuoteSummary(quoteData);
+    message += `\n---\n`;
+    message += `Enviado por: ${senderName}\n`;
+    message += `${senderCompany}\n`;
+
+    if (customMessage) {
+      message += `\n💬 ${customMessage}`;
+    }
+
+    // Limpiar número de teléfono
+    const cleanPhone = recipientPhone?.replace(/\D/g, '') || '';
+
+    // Generar URL
+    const encodedMessage = encodeURIComponent(message);
+    const whatsappUrl = cleanPhone
+      ? `https://wa.me/${cleanPhone}?text=${encodedMessage}`
+      : `https://wa.me/?text=${encodedMessage}`;
+
+    return {
+      success: true,
+      method: 'whatsapp',
+      shareUrl: whatsappUrl
+    };
+
+  } catch (error) {
+    return {
+      success: false,
+      method: 'whatsapp',
+      error: 'Error generando enlace de WhatsApp'
+    };
+  }
+}
+
+/**
+ * Genera contenido de email
+ */
+export function generateEmailContent(options: ShareOptions): {
+  subject: string;
+  body: string;
+  html: string;
+} {
+  const { quoteData, senderName, senderCompany, customMessage } = options;
+  const summary = quoteData.summary || {};
+
+  const subject = `Pre-Cotización AIRpipe - ${quoteData.quoteNumber}`;
+
+  // Versión texto plano
+  let body = generateQuoteSummary(quoteData).replace(/\*/g, '');
+  body += `\n---\nEnviado por: ${senderName} - ${senderCompany}`;
+  if (customMessage) {
+    body += `\n\n${customMessage}`;
+  }
+
+  // Versión HTML
+  const html = `
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <style>
+        body { font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; }
+        .header { background: #1e40af; color: white; padding: 20px; text-align: center; }
+        .content { padding: 20px; }
+        .quote-info { background: #f3f4f6; padding: 15px; border-radius: 8px; margin: 15px 0; }
+        .total { font-size: 24px; font-weight: bold; color: #1e40af; }
+        .footer { border-top: 1px solid #e5e7eb; padding-top: 15px; margin-top: 20px; font-size: 12px; color: #6b7280; }
+        table { width: 100%; border-collapse: collapse; margin: 15px 0; }
+        th, td { padding: 8px; text-align: left; border-bottom: 1px solid #e5e7eb; }
+        th { background: #f9fafb; }
+      </style>
+    </head>
+    <body>
+      <div class="header">
+        <h1>AIRpipe</h1>
+        <p>Pre-Cotización ${quoteData.quoteNumber}</p>
+      </div>
+      <div class="content">
+        <div class="quote-info">
+          <p><strong>Proyecto:</strong> ${quoteData.metadata?.projectName || 'N/A'}</p>
+          <p><strong>Cliente:</strong> ${quoteData.metadata?.clientName || 'N/A'}</p>
+          <p><strong>Fecha:</strong> ${new Date(quoteData.createdAt).toLocaleDateString('es-MX')}</p>
+          <p><strong>Vigencia:</strong> ${quoteData.metadata?.validityDays || 15} días</p>
+        </div>
+
+        <h3>Especificaciones</h3>
+        <p>Diámetro: ${quoteData.specifications?.pipeDiameter} |
+           Longitud: ${quoteData.specifications?.totalLengthM}m |
+           Tramos: ${quoteData.specifications?.numSections}</p>
+
+        <h3>Materiales</h3>
+        <table>
+          <tr><th>Cant.</th><th>Descripción</th><th>Precio Unit.</th><th>Total</th></tr>
+          ${quoteData.items?.map((item: any) => `
+            <tr>
+              <td>${item.quantity} ${item.unit}</td>
+              <td>${item.description}</td>
+              <td>$${item.unitPrice?.toLocaleString()}</td>
+              <td>$${item.total?.toLocaleString()}</td>
+            </tr>
+          `).join('') || ''}
+        </table>
+
+        <div style="text-align: right; margin-top: 20px;">
+          <p>Subtotal: $${summary.subtotal?.toLocaleString()} ${summary.currency}</p>
+          ${summary.discountPercent > 0 ? `<p>Descuento (${summary.discountPercent}%): -$${summary.discountAmount?.toLocaleString()}</p>` : ''}
+          <p class="total">TOTAL: $${summary.total?.toLocaleString()} ${summary.currency}</p>
+        </div>
+
+        ${customMessage ? `<div class="quote-info"><p><strong>Mensaje:</strong> ${customMessage}</p></div>` : ''}
+
+        <div class="footer">
+          <p>Enviado por: ${senderName} - ${senderCompany}</p>
+          <p>Pre-cotización sujeta a verificación en sitio. Precios no incluyen IVA.</p>
+          <p>Garantía AIRpipe: 10 años en productos.</p>
+        </div>
+      </div>
+    </body>
+    </html>
+  `;
+
+  return { subject, body, html };
+}
+
+/**
+ * Genera URL de mailto
+ */
+export function generateMailtoUrl(options: ShareOptions): ShareResult {
+  try {
+    const { recipientEmail } = options;
+    const { subject, body } = generateEmailContent(options);
+
+    const mailtoUrl = `mailto:${recipientEmail || ''}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
+
+    return {
+      success: true,
+      method: 'email',
+      shareUrl: mailtoUrl
+    };
+
+  } catch (error) {
+    return {
+      success: false,
+      method: 'email',
+      error: 'Error generando enlace de email'
+    };
+  }
+}
+
+export const shareService = {
+  generateWhatsAppUrl,
+  generateEmailContent,
+  generateMailtoUrl,
+  generateQuoteSummary
+};
+```
+
+---
+
+## TAREA 6: ACTUALIZAR RUTAS DEL API
+
+Modificar `server/routes/assistant.ts` para agregar nuevos endpoints:
+
+```typescript
+// server/routes/assistant.ts - AGREGAR estos endpoints
+
+import { historyService } from '../services/chat/history';
+import { shareService } from '../services/share/quote-share';
+import { guardrailsService } from '../services/llm/guardrails';
+
+// ... endpoints existentes ...
+
+/**
+ * GET /api/assistant/conversations
+ * Lista conversaciones del usuario
+ */
+router.get('/conversations', async (req, res) => {
+  try {
+    const userId = req.user?.id; // Obtener del middleware de auth
+    if (!userId) {
+      return res.status(401).json({ success: false, error: 'No autenticado' });
+    }
+
+    const conversations = await historyService.getConversations(userId);
+    res.json({ success: true, conversations });
+  } catch (error) {
+    console.error('Error fetching conversations:', error);
+    res.status(500).json({ success: false, error: 'Error obteniendo conversaciones' });
+  }
+});
+
+/**
+ * GET /api/assistant/conversations/:id
+ * Obtiene una conversación con sus mensajes
+ */
+router.get('/conversations/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const conversation = await historyService.getConversationWithMessages(id);
+
+    if (!conversation) {
+      return res.status(404).json({ success: false, error: 'Conversación no encontrada' });
+    }
+
+    res.json({ success: true, conversation });
+  } catch (error) {
+    console.error('Error fetching conversation:', error);
+    res.status(500).json({ success: false, error: 'Error obteniendo conversación' });
+  }
+});
+
+/**
+ * DELETE /api/assistant/conversations/:id
+ * Elimina una conversación
+ */
+router.delete('/conversations/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const userId = req.user?.id;
+
+    const deleted = await historyService.deleteConversation(id, userId);
+
+    if (!deleted) {
+      return res.status(404).json({ success: false, error: 'Conversación no encontrada' });
+    }
+
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Error deleting conversation:', error);
+    res.status(500).json({ success: false, error: 'Error eliminando conversación' });
+  }
+});
+
+/**
+ * POST /api/assistant/share/whatsapp
+ * Genera URL de WhatsApp para compartir cotización
+ */
+router.post('/share/whatsapp', async (req, res) => {
+  try {
+    const { quoteData, recipientPhone, customMessage } = req.body;
+    const user = req.user;
+
+    const result = shareService.generateWhatsAppUrl({
+      quoteData,
+      recipientPhone,
+      senderName: user?.contact_name || 'Vendedor AIRpipe',
+      senderCompany: user?.company_name || 'AIRpipe',
+      customMessage
+    });
+
+    res.json(result);
+  } catch (error) {
+    console.error('Error generating WhatsApp share:', error);
+    res.status(500).json({ success: false, error: 'Error generando enlace' });
+  }
+});
+
+/**
+ * POST /api/assistant/share/email
+ * Genera contenido y URL de email para compartir cotización
+ */
+router.post('/share/email', async (req, res) => {
+  try {
+    const { quoteData, recipientEmail, customMessage } = req.body;
+    const user = req.user;
+
+    const urlResult = shareService.generateMailtoUrl({
+      quoteData,
+      recipientEmail,
+      senderName: user?.contact_name || 'Vendedor AIRpipe',
+      senderCompany: user?.company_name || 'AIRpipe',
+      customMessage
+    });
+
+    const emailContent = shareService.generateEmailContent({
+      quoteData,
+      senderName: user?.contact_name || 'Vendedor AIRpipe',
+      senderCompany: user?.company_name || 'AIRpipe',
+      customMessage
+    });
+
+    res.json({
+      ...urlResult,
+      emailContent
+    });
+  } catch (error) {
+    console.error('Error generating email share:', error);
+    res.status(500).json({ success: false, error: 'Error generando email' });
+  }
+});
+
+/**
+ * GET /api/assistant/usage
+ * Obtiene estadísticas de uso del usuario
+ */
+router.get('/usage', async (req, res) => {
+  try {
+    const userId = req.user?.id;
+    const stats = guardrailsService.getUsageStats(userId);
+
+    res.json({
+      success: true,
+      usage: stats || {
+        requestCount: 0,
+        tokenCount: 0,
+        costEstimate: 0
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, error: 'Error obteniendo estadísticas' });
+  }
+});
+```
+
+---
+
+## TAREA 7: COMPONENTE DE HISTÓRICO DE CHAT
+
+Crear `client/src/components/assistant/ChatHistory.tsx`:
+
+```tsx
+// client/src/components/assistant/ChatHistory.tsx
+
+import React, { useState, useEffect } from 'react';
+import { MessageCircle, Trash2, ChevronRight, Plus } from 'lucide-react';
+import { Button } from '@/components/ui/button';
+import { ScrollArea } from '@/components/ui/scroll-area';
+
+interface Conversation {
+  id: string;
+  title: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface ChatHistoryProps {
+  onSelectConversation: (id: string | null) => void;
+  selectedId: string | null;
+}
+
+export default function ChatHistory({ onSelectConversation, selectedId }: ChatHistoryProps) {
+  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    fetchConversations();
+  }, []);
+
+  const fetchConversations = async () => {
+    try {
+      const response = await fetch('/api/assistant/conversations');
+      const data = await response.json();
+      if (data.success) {
+        setConversations(data.conversations);
+      }
+    } catch (error) {
+      console.error('Error fetching conversations:', error);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const deleteConversation = async (id: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (!confirm('¿Eliminar esta conversación?')) return;
+
+    try {
+      await fetch(`/api/assistant/conversations/${id}`, { method: 'DELETE' });
+      setConversations(prev => prev.filter(c => c.id !== id));
+      if (selectedId === id) {
+        onSelectConversation(null);
+      }
+    } catch (error) {
+      console.error('Error deleting conversation:', error);
+    }
+  };
+
+  const formatDate = (dateStr: string) => {
+    const date = new Date(dateStr);
+    const now = new Date();
+    const diff = now.getTime() - date.getTime();
+    const days = Math.floor(diff / (1000 * 60 * 60 * 24));
+
+    if (days === 0) return 'Hoy';
+    if (days === 1) return 'Ayer';
+    if (days < 7) return `Hace ${days} días`;
+    return date.toLocaleDateString('es-MX', { month: 'short', day: 'numeric' });
+  };
+
+  return (
+    <div className="w-64 border-r border-slate-700 bg-slate-900 flex flex-col">
+      <div className="p-4 border-b border-slate-700">
+        <Button
+          onClick={() => onSelectConversation(null)}
+          className="w-full"
+          variant="outline"
+        >
+          <Plus className="h-4 w-4 mr-2" />
+          Nueva conversación
+        </Button>
+      </div>
+
+      <ScrollArea className="flex-1">
+        <div className="p-2">
+          {loading ? (
+            <div className="text-center py-4 text-slate-400">Cargando...</div>
+          ) : conversations.length === 0 ? (
+            <div className="text-center py-4 text-slate-400 text-sm">
+              Sin conversaciones previas
+            </div>
+          ) : (
+            conversations.map(conv => (
+              <div
+                key={conv.id}
+                onClick={() => onSelectConversation(conv.id)}
+                className={`
+                  p-3 rounded-lg cursor-pointer mb-1 group
+                  flex items-center justify-between
+                  ${selectedId === conv.id
+                    ? 'bg-blue-600/20 border border-blue-500/50'
+                    : 'hover:bg-slate-800'}
+                `}
+              >
+                <div className="flex-1 min-w-0">
+                  <div className="flex items-center gap-2">
+                    <MessageCircle className="h-4 w-4 text-slate-400 flex-shrink-0" />
+                    <span className="text-sm text-white truncate">
+                      {conv.title}
+                    </span>
+                  </div>
+                  <span className="text-xs text-slate-500 ml-6">
+                    {formatDate(conv.updatedAt)}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                  <button
+                    onClick={(e) => deleteConversation(conv.id, e)}
+                    className="p-1 hover:bg-red-500/20 rounded"
+                  >
+                    <Trash2 className="h-4 w-4 text-red-400" />
+                  </button>
+                  <ChevronRight className="h-4 w-4 text-slate-400" />
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      </ScrollArea>
+    </div>
+  );
+}
+```
+
+---
+
+## TAREA 8: COMPONENTE PARA COMPARTIR COTIZACIÓN
+
+Crear `client/src/components/assistant/ShareQuoteModal.tsx`:
+
+```tsx
+// client/src/components/assistant/ShareQuoteModal.tsx
+
+import React, { useState } from 'react';
+import { X, Send, MessageCircle, Mail, Copy, Check } from 'lucide-react';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { Textarea } from '@/components/ui/textarea';
+
+interface ShareQuoteModalProps {
+  quoteData: any;
+  onClose: () => void;
+}
+
+export default function ShareQuoteModal({ quoteData, onClose }: ShareQuoteModalProps) {
+  const [method, setMethod] = useState<'whatsapp' | 'email'>('whatsapp');
+  const [recipient, setRecipient] = useState('');
+  const [customMessage, setCustomMessage] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [copied, setCopied] = useState(false);
+
+  const handleShare = async () => {
+    setLoading(true);
+
+    try {
+      const endpoint = method === 'whatsapp'
+        ? '/api/assistant/share/whatsapp'
+        : '/api/assistant/share/email';
+
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          quoteData,
+          [method === 'whatsapp' ? 'recipientPhone' : 'recipientEmail']: recipient,
+          customMessage
+        })
+      });
+
+      const data = await response.json();
+
+      if (data.success && data.shareUrl) {
+        window.open(data.shareUrl, '_blank');
+        onClose();
+      }
+    } catch (error) {
+      console.error('Error sharing:', error);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const copyToClipboard = async () => {
+    const summary = `Pre-Cotización AIRpipe ${quoteData.quoteNumber}\n` +
+      `Total: $${quoteData.summary?.total?.toLocaleString()} ${quoteData.summary?.currency}`;
+
+    await navigator.clipboard.writeText(summary);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
+
+  return (
+    <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50">
+      <div className="bg-slate-800 rounded-xl p-6 w-full max-w-md m-4">
+        <div className="flex items-center justify-between mb-6">
+          <h2 className="text-xl font-bold text-white">Compartir Cotización</h2>
+          <button onClick={onClose} className="text-slate-400 hover:text-white">
+            <X className="h-5 w-5" />
+          </button>
+        </div>
+
+        {/* Quote Summary */}
+        <div className="bg-slate-700/50 rounded-lg p-4 mb-6">
+          <div className="flex justify-between items-center">
+            <div>
+              <p className="text-sm text-slate-400">Cotización</p>
+              <p className="text-white font-medium">{quoteData.quoteNumber}</p>
+            </div>
+            <div className="text-right">
+              <p className="text-sm text-slate-400">Total</p>
+              <p className="text-xl font-bold text-green-400">
+                ${quoteData.summary?.total?.toLocaleString()} {quoteData.summary?.currency}
+              </p>
+            </div>
+          </div>
+        </div>
+
+        {/* Method Selection */}
+        <div className="flex gap-2 mb-4">
+          <Button
+            variant={method === 'whatsapp' ? 'default' : 'outline'}
+            onClick={() => setMethod('whatsapp')}
+            className="flex-1"
+          >
+            <MessageCircle className="h-4 w-4 mr-2" />
+            WhatsApp
+          </Button>
+          <Button
+            variant={method === 'email' ? 'default' : 'outline'}
+            onClick={() => setMethod('email')}
+            className="flex-1"
+          >
+            <Mail className="h-4 w-4 mr-2" />
+            Email
+          </Button>
+        </div>
+
+        {/* Recipient Input */}
+        <div className="mb-4">
+          <label className="block text-sm text-slate-400 mb-1">
+            {method === 'whatsapp' ? 'Número de teléfono (opcional)' : 'Email del destinatario'}
+          </label>
+          <Input
+            type={method === 'whatsapp' ? 'tel' : 'email'}
+            placeholder={method === 'whatsapp' ? '+52 55 1234 5678' : 'cliente@empresa.com'}
+            value={recipient}
+            onChange={(e) => setRecipient(e.target.value)}
+            className="bg-slate-700 border-slate-600"
+          />
+        </div>
+
+        {/* Custom Message */}
+        <div className="mb-6">
+          <label className="block text-sm text-slate-400 mb-1">
+            Mensaje adicional (opcional)
+          </label>
+          <Textarea
+            placeholder="Agregar un mensaje personalizado..."
+            value={customMessage}
+            onChange={(e) => setCustomMessage(e.target.value)}
+            className="bg-slate-700 border-slate-600 h-20"
+          />
+        </div>
+
+        {/* Actions */}
+        <div className="flex gap-2">
+          <Button
+            variant="outline"
+            onClick={copyToClipboard}
+            className="flex-shrink-0"
+          >
+            {copied ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
+          </Button>
+          <Button
+            onClick={handleShare}
+            disabled={loading}
+            className="flex-1 bg-blue-600 hover:bg-blue-700"
+          >
+            <Send className="h-4 w-4 mr-2" />
+            {loading ? 'Abriendo...' : `Enviar por ${method === 'whatsapp' ? 'WhatsApp' : 'Email'}`}
+          </Button>
+        </div>
+      </div>
+    </div>
+  );
+}
+```
+
+---
+
+## TAREA 9: ACTUALIZAR CHAT INTERFACE
+
+Modificar `client/src/components/assistant/ChatInterface.tsx`:
+
+```tsx
+// client/src/components/assistant/ChatInterface.tsx - ACTUALIZADO FASE 2
+
+import React, { useState, useRef, useEffect } from 'react';
+import { Send, Bot, User, Loader2, Share2, AlertCircle } from 'lucide-react';
+import { Button } from '@/components/ui/button';
+import { Textarea } from '@/components/ui/textarea';
+import { ScrollArea } from '@/components/ui/scroll-area';
+import ChatHistory from './ChatHistory';
+import ShareQuoteModal from './ShareQuoteModal';
+
+interface Message {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  toolResults?: any[];
+  createdAt?: string;
+}
+
+export default function ChatInterface() {
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [input, setInput] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [conversationId, setConversationId] = useState<string | null>(null);
+  const [showHistory, setShowHistory] = useState(true);
+  const [shareQuote, setShareQuote] = useState<any>(null);
+  const [warnings, setWarnings] = useState<string[]>([]);
+  const scrollRef = useRef<HTMLDivElement>(null);
+
+  // Cargar conversación seleccionada
+  const loadConversation = async (id: string | null) => {
+    if (!id) {
+      setMessages([]);
+      setConversationId(null);
+      return;
+    }
+
+    try {
+      const response = await fetch(`/api/assistant/conversations/${id}`);
+      const data = await response.json();
+      if (data.success && data.conversation) {
+        setMessages(data.conversation.messages || []);
+        setConversationId(id);
+      }
+    } catch (error) {
+      console.error('Error loading conversation:', error);
+    }
+  };
+
+  // Scroll al final cuando hay nuevos mensajes
+  useEffect(() => {
+    if (scrollRef.current) {
+      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    }
+  }, [messages]);
+
+  const sendMessage = async () => {
+    if (!input.trim() || loading) return;
+
+    const userMessage: Message = {
+      id: Date.now().toString(),
+      role: 'user',
+      content: input.trim()
+    };
+
+    setMessages(prev => [...prev, userMessage]);
+    setInput('');
+    setLoading(true);
+    setWarnings([]);
+
+    try {
+      const response = await fetch('/api/assistant/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: userMessage.content,
+          conversationId
+        })
+      });
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.error || 'Error en el servidor');
+      }
+
+      if (data.warnings) {
+        setWarnings(data.warnings);
+      }
+
+      // Actualizar conversationId si es nueva
+      if (data.conversationId && !conversationId) {
+        setConversationId(data.conversationId);
+      }
+
+      const assistantMessage: Message = {
+        id: (Date.now() + 1).toString(),
+        role: 'assistant',
+        content: data.message,
+        toolResults: data.toolResults
+      };
+
+      setMessages(prev => [...prev, assistantMessage]);
+
+    } catch (error: any) {
+      const errorMessage: Message = {
+        id: (Date.now() + 1).toString(),
+        role: 'assistant',
+        content: `❌ ${error.message || 'Error al procesar tu mensaje. Intenta de nuevo.'}`
+      };
+      setMessages(prev => [...prev, errorMessage]);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleKeyPress = (e: React.KeyboardEvent) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      sendMessage();
+    }
+  };
+
+  // Detectar si hay una cotización en los resultados
+  const getQuoteFromResults = (toolResults?: any[]) => {
+    if (!toolResults) return null;
+    const prequote = toolResults.find(r => r.tool === 'generate_prequote');
+    return prequote?.result;
+  };
+
+  return (
+    <div className="flex h-[600px] bg-slate-900 rounded-lg overflow-hidden border border-slate-700">
+      {/* Sidebar de historial */}
+      {showHistory && (
+        <ChatHistory
+          onSelectConversation={loadConversation}
+          selectedId={conversationId}
+        />
+      )}
+
+      {/* Chat principal */}
+      <div className="flex-1 flex flex-col">
+        {/* Warnings */}
+        {warnings.length > 0 && (
+          <div className="bg-yellow-500/10 border-b border-yellow-500/20 p-2">
+            <div className="flex items-center gap-2 text-yellow-400 text-sm">
+              <AlertCircle className="h-4 w-4" />
+              {warnings.join(' ')}
+            </div>
+          </div>
+        )}
+
+        {/* Messages */}
+        <ScrollArea ref={scrollRef} className="flex-1 p-4">
+          {messages.length === 0 ? (
+            <div className="h-full flex items-center justify-center">
+              <div className="text-center">
+                <Bot className="h-12 w-12 text-blue-400 mx-auto mb-4" />
+                <h3 className="text-lg font-medium text-white mb-2">
+                  Asistente AIRpipe
+                </h3>
+                <p className="text-slate-400 max-w-sm">
+                  Pregúntame sobre dimensionamiento de tubería, cotizaciones,
+                  o especificaciones técnicas.
+                </p>
+                <div className="mt-4 flex flex-wrap gap-2 justify-center">
+                  {[
+                    '¿Qué diámetro necesito para 200m y 180 CFM?',
+                    'Cotizar 100m de DN50 con 6 codos',
+                    '¿Cuál es la presión máxima?'
+                  ].map((suggestion, i) => (
+                    <button
+                      key={i}
+                      onClick={() => setInput(suggestion)}
+                      className="text-sm bg-slate-800 hover:bg-slate-700 text-slate-300 px-3 py-1.5 rounded-full transition-colors"
+                    >
+                      {suggestion}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {messages.map(msg => (
+                <div
+                  key={msg.id}
+                  className={`flex gap-3 ${msg.role === 'user' ? 'justify-end' : ''}`}
+                >
+                  {msg.role === 'assistant' && (
+                    <div className="w-8 h-8 rounded-full bg-blue-600 flex items-center justify-center flex-shrink-0">
+                      <Bot className="h-5 w-5 text-white" />
+                    </div>
+                  )}
+                  <div
+                    className={`
+                      max-w-[80%] rounded-lg p-3
+                      ${msg.role === 'user'
+                        ? 'bg-blue-600 text-white'
+                        : 'bg-slate-800 text-slate-100'}
+                    `}
+                  >
+                    <div className="whitespace-pre-wrap">{msg.content}</div>
+
+                    {/* Botón de compartir si hay cotización */}
+                    {msg.role === 'assistant' && getQuoteFromResults(msg.toolResults) && (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => setShareQuote(getQuoteFromResults(msg.toolResults))}
+                        className="mt-2 text-blue-400 hover:text-blue-300"
+                      >
+                        <Share2 className="h-4 w-4 mr-1" />
+                        Compartir cotización
+                      </Button>
+                    )}
+                  </div>
+                  {msg.role === 'user' && (
+                    <div className="w-8 h-8 rounded-full bg-slate-600 flex items-center justify-center flex-shrink-0">
+                      <User className="h-5 w-5 text-white" />
+                    </div>
+                  )}
+                </div>
+              ))}
+              {loading && (
+                <div className="flex gap-3">
+                  <div className="w-8 h-8 rounded-full bg-blue-600 flex items-center justify-center">
+                    <Bot className="h-5 w-5 text-white" />
+                  </div>
+                  <div className="bg-slate-800 rounded-lg p-3">
+                    <Loader2 className="h-5 w-5 animate-spin text-blue-400" />
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </ScrollArea>
+
+        {/* Input */}
+        <div className="p-4 border-t border-slate-700">
+          <div className="flex gap-2">
+            <Textarea
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              onKeyPress={handleKeyPress}
+              placeholder="Escribe tu mensaje..."
+              className="flex-1 bg-slate-800 border-slate-600 resize-none"
+              rows={2}
+              disabled={loading}
+            />
+            <Button
+              onClick={sendMessage}
+              disabled={!input.trim() || loading}
+              className="bg-blue-600 hover:bg-blue-700 self-end"
+            >
+              {loading ? (
+                <Loader2 className="h-5 w-5 animate-spin" />
+              ) : (
+                <Send className="h-5 w-5" />
+              )}
+            </Button>
+          </div>
+        </div>
+      </div>
+
+      {/* Modal de compartir */}
+      {shareQuote && (
+        <ShareQuoteModal
+          quoteData={shareQuote}
+          onClose={() => setShareQuote(null)}
+        />
+      )}
+    </div>
+  );
+}
+```
+
+---
+
+## TAREA 10: EJECUTAR MIGRACIÓN DE BASE DE DATOS
+
+Ejecutar en la terminal:
+
+```bash
+node -e "
+const { Pool } = require('pg');
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+
+const migration = \`
+CREATE TABLE IF NOT EXISTS chat_conversations (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID REFERENCES distributors(id) ON DELETE CASCADE,
+  title VARCHAR(255) DEFAULT 'Nueva conversación',
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  is_active BOOLEAN DEFAULT true,
+  metadata JSONB DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  conversation_id UUID REFERENCES chat_conversations(id) ON DELETE CASCADE,
+  role VARCHAR(20) NOT NULL CHECK (role IN ('user', 'assistant', 'system')),
+  content TEXT NOT NULL,
+  tool_calls JSONB,
+  tool_results JSONB,
+  tokens_used INTEGER,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_conversations_user ON chat_conversations(user_id);
+CREATE INDEX IF NOT EXISTS idx_chat_messages_conversation ON chat_messages(conversation_id);
+CREATE INDEX IF NOT EXISTS idx_chat_messages_created ON chat_messages(created_at);
+\`;
+
+pool.query(migration)
+  .then(() => { console.log('✅ Migración completada'); pool.end(); })
+  .catch(e => { console.error('❌ Error:', e.message); pool.end(); });
+"
+```
+
+---
+
+## VERIFICACIÓN FINAL FASE 2
+
+Al terminar, verificar que:
+
+- [ ] Feature flags actualizados con `USE_LLM_FOR_SIZING: true` y `USE_LLM_FOR_PREQUOTE: true`
+- [ ] El chat puede extraer datos de lenguaje natural ("Necesito 200m con 180 CFM a 100 PSI")
+- [ ] Guardrails funcionando (rate limiting, validación de input)
+- [ ] Tablas `chat_conversations` y `chat_messages` creadas
+- [ ] Histórico de conversaciones se guarda y recupera
+- [ ] Botón "Compartir cotización" aparece después de generar una
+- [ ] WhatsApp y Email abren correctamente con los datos
+- [ ] Modelo actualizado a GPT-4o
+
+---
+
+## PRÓXIMAS FASES
+
+**Fase 3:** RAG + Multi-LLM
+- Qdrant para búsqueda vectorial de documentación
+- Claude para preguntas de razonamiento complejo
+- Mistral para consultas simples/rápidas
+
+**Fase 4:** Enterprise
+- PWA con modo offline
+- MCP Server para integraciones
+- Analytics avanzados

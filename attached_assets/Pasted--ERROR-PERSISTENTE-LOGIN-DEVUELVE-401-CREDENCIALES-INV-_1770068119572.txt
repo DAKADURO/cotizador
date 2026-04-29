@@ -1,0 +1,216 @@
+# 🚨 ERROR PERSISTENTE: LOGIN DEVUELVE 401 "CREDENCIALES INVÁLIDAS"
+
+## Estado Actual Verificado
+
+| Endpoint | Status | Respuesta |
+|----------|--------|-----------|
+| `GET /api/health` | ✅ 200 | OK |
+| `GET /api/auth/me` | ✅ 401 | `{"error":"No autenticado"}` (correcto) |
+| `POST /api/auth/login` | ❌ 401 | `{"error":"Credenciales inválidas"}` |
+
+**El servidor está estable pero el login sigue fallando.**
+
+## Credenciales Usadas
+
+```
+Email: jmq73@icloud.com
+Password: Admin123!
+```
+
+Replit afirmó haberlas verificado y corregido múltiples veces, pero siguen sin funcionar.
+
+---
+
+## 🔍 DIAGNÓSTICO PROFUNDO REQUERIDO
+
+El problema NO es de conexión ni de servidor crasheando. El problema está en la **verificación de contraseña**.
+
+### Paso 1: Verificar el hash actual en la BD
+
+```sql
+-- Ejecutar en la consola de PostgreSQL de Replit
+SELECT id, email, password_hash, role, status
+FROM users
+WHERE email = 'jmq73@icloud.com';
+```
+
+**Anotar el password_hash exacto** (debería empezar con `$2a$` o `$2b$`).
+
+### Paso 2: Verificar que bcrypt.compare funciona
+
+Agregar este código temporal de diagnóstico en la ruta de login:
+
+```typescript
+// En server/routes.ts, dentro de POST /api/auth/login
+app.post("/api/auth/login", async (req, res) => {
+  const { email, password } = req.body;
+
+  console.log("========== DEBUG LOGIN ==========");
+  console.log("1. Email recibido:", email);
+  console.log("2. Password recibido:", password);
+  console.log("3. Password length:", password?.length);
+  console.log("4. Password bytes:", Buffer.from(password || '').toString('hex'));
+
+  try {
+    // Buscar usuario
+    const user = await db.query.users.findFirst({
+      where: eq(users.email, email.toLowerCase().trim())
+    });
+
+    console.log("5. Usuario encontrado:", !!user);
+    if (user) {
+      console.log("6. User ID:", user.id);
+      console.log("7. User status:", user.status);
+      console.log("8. Hash stored (first 20 chars):", user.passwordHash?.substring(0, 20));
+      console.log("9. Hash length:", user.passwordHash?.length);
+
+      // Verificar contraseña
+      const isValid = await bcrypt.compare(password, user.passwordHash);
+      console.log("10. bcrypt.compare result:", isValid);
+
+      // Test adicional: generar hash del password recibido
+      const testHash = await bcrypt.hash(password, 10);
+      console.log("11. Test hash generated:", testHash.substring(0, 20));
+
+      if (!isValid) {
+        // Verificar si el hash está corrupto
+        const isValidBcryptHash = /^\$2[aby]?\$\d{1,2}\$[.\/A-Za-z0-9]{53}$/.test(user.passwordHash || '');
+        console.log("12. Is valid bcrypt format:", isValidBcryptHash);
+      }
+    }
+    console.log("==================================");
+
+    // ... resto del código de login
+  } catch (error) {
+    console.error("LOGIN ERROR:", error);
+  }
+});
+```
+
+### Paso 3: Verificar manualmente en Node.js
+
+En la terminal de Replit, ejecutar:
+
+```javascript
+// En la consola de Node.js
+const bcrypt = require('bcrypt');
+
+// El hash que obtuviste de la BD
+const storedHash = 'PEGAR_EL_HASH_DE_LA_BD_AQUI';
+const password = 'Admin123!';
+
+bcrypt.compare(password, storedHash).then(result => {
+  console.log('Match:', result);
+});
+
+// También probar generando un nuevo hash
+bcrypt.hash('Admin123!', 10).then(hash => {
+  console.log('New hash:', hash);
+});
+```
+
+---
+
+## ⚠️ POSIBLES CAUSAS
+
+### Causa 1: Hash corrupto o incorrecto
+El hash almacenado puede no corresponder a "Admin123!".
+
+**Solución:** Generar nuevo hash y actualizar:
+```sql
+-- Primero, en Node.js, generar el hash:
+-- const bcrypt = require('bcrypt');
+-- bcrypt.hash('Admin123!', 10).then(h => console.log(h));
+-- Copiar el resultado
+
+UPDATE users
+SET password_hash = '$2b$10$HASH_GENERADO_AQUI'
+WHERE email = 'jmq73@icloud.com';
+```
+
+### Causa 2: Campo incorrecto en el schema
+Verificar que el campo se llama `passwordHash` (camelCase) o `password_hash` (snake_case).
+
+```typescript
+// En shared/schema.ts, verificar la definición de users
+export const users = pgTable("users", {
+  // ... otros campos
+  passwordHash: text("password_hash").notNull(), // ¿Existe este campo?
+});
+```
+
+### Causa 3: Status del usuario no es "active"
+```sql
+SELECT status FROM users WHERE email = 'jmq73@icloud.com';
+-- Si no es 'active', actualizar:
+UPDATE users SET status = 'active' WHERE email = 'jmq73@icloud.com';
+```
+
+### Causa 4: Email case sensitivity
+```sql
+-- Verificar el email exacto en la BD
+SELECT email FROM users WHERE LOWER(email) = 'jmq73@icloud.com';
+```
+
+### Causa 5: Encoding del password
+El password puede tener caracteres invisibles o encoding incorrecto.
+
+---
+
+## 🔧 SOLUCIÓN RÁPIDA (Si todo lo demás falla)
+
+Resetear completamente la contraseña del usuario:
+
+```typescript
+// Ejecutar este script una vez para resetear la contraseña
+import bcrypt from 'bcrypt';
+import { db } from './db';
+import { users } from '@shared/schema';
+import { eq } from 'drizzle-orm';
+
+async function resetPassword() {
+  const newHash = await bcrypt.hash('Admin123!', 10);
+  console.log('Generated hash:', newHash);
+
+  await db.update(users)
+    .set({ passwordHash: newHash })
+    .where(eq(users.email, 'jmq73@icloud.com'));
+
+  console.log('Password updated for jmq73@icloud.com');
+
+  // Verificar
+  const user = await db.query.users.findFirst({
+    where: eq(users.email, 'jmq73@icloud.com')
+  });
+
+  const isValid = await bcrypt.compare('Admin123!', user.passwordHash);
+  console.log('Verification:', isValid ? '✅ SUCCESS' : '❌ FAILED');
+}
+
+resetPassword();
+```
+
+---
+
+## 📋 CHECKLIST DE VERIFICACIÓN
+
+```
+[ ] 1. Obtener el hash actual de la BD
+[ ] 2. Verificar que el hash tiene formato bcrypt válido ($2a$ o $2b$)
+[ ] 3. Probar bcrypt.compare() manualmente en Node.js
+[ ] 4. Verificar que el campo del schema es correcto
+[ ] 5. Verificar que el status del usuario es "active"
+[ ] 6. Si nada funciona, regenerar el hash con el script de solución rápida
+[ ] 7. Republicar y probar
+```
+
+---
+
+## 🎯 RESPONDE CON:
+
+1. **El hash actual** de la BD (SELECT password_hash FROM users WHERE email = 'jmq73@icloud.com')
+2. **Los logs de debug** cuando intentas hacer login
+3. **El resultado** de bcrypt.compare() manual
+4. **Confirmación** de que el script de solución rápida se ejecutó correctamente
+
+Sin esta información, no puedo avanzar con las pruebas del resto del sistema.

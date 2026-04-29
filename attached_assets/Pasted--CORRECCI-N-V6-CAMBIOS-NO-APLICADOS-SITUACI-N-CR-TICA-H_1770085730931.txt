@@ -1,0 +1,232 @@
+# 🚨🚨🚨 CORRECCIÓN V6 - CAMBIOS NO APLICADOS 🚨🚨🚨
+
+## SITUACIÓN CRÍTICA
+
+He realizado **6 ciclos de testing** y los mismos 4 problemas persisten **SIN NINGÚN CAMBIO**:
+
+| Test | API Key | /admin/categorias | Pre-Cotización | Chat IA |
+|------|---------|-------------------|----------------|---------|
+| V1 | ❌ DUMMY | ❌ Blanco | ❌ Vacío | ❌ Vacío |
+| V2 | ❌ DUMMY | ❌ Blanco | ❌ Vacío | ❌ Vacío |
+| V3 | ❌ DUMMY | ❌ Blanco | ❌ Vacío | ❌ Vacío |
+| V4 | ❌ DUMMY | ❌ Blanco | ❌ Vacío | ❌ Vacío |
+| V5 | ❌ DUMMY | ❌ Blanco | ❌ Vacío | ❌ Vacío |
+| **V6** | ❌ DUMMY | ❌ Blanco | ❌ Vacío | ❌ Vacío |
+
+---
+
+# INSTRUCCIONES PASO A PASO (EJECUTAR EN ORDEN)
+
+## PASO 1: CONFIGURAR API KEY DE OPENAI
+
+**ESTO ES CRÍTICO - SIN ESTO EL CHAT NO FUNCIONA**
+
+1. Click en el icono de **candado** (Secrets) en el sidebar izquierdo de Replit
+2. Click en **"+ New Secret"**
+3. En **Key** escribe: `OPENAI_API_KEY`
+4. En **Value** pega tu API key de OpenAI (empieza con `sk-proj-` o `sk-`)
+5. Click **"Add Secret"**
+
+**VERIFICACIÓN**: Después de agregar el secret, ejecuta en la Shell:
+```bash
+echo $OPENAI_API_KEY | head -c 10
+```
+Debe mostrar: `sk-proj-xx` o similar (NO debe mostrar vacío o "DUMMY")
+
+---
+
+## PASO 2: CREAR COMPONENTE CategoryManager
+
+**Crear archivo**: `client/src/pages/admin/CategoryManager.tsx`
+
+```tsx
+import { useState, useEffect } from 'react';
+
+interface Category {
+  id: number;
+  name: string;
+  description: string;
+  isVisible: boolean;
+}
+
+export default function CategoryManager() {
+  const [categories, setCategories] = useState<Category[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    fetch('/api/categories/all')
+      .then(res => res.json())
+      .then(data => {
+        setCategories(data.categories || []);
+        setLoading(false);
+      })
+      .catch(() => setLoading(false));
+  }, []);
+
+  if (loading) {
+    return (
+      <div className="flex items-center justify-center h-screen">
+        <p>Cargando categorías...</p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="container mx-auto p-6">
+      <h1 className="text-3xl font-bold mb-6">Gestión de Categorías</h1>
+
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+        {categories.map((cat) => (
+          <div key={cat.id} className="border rounded-lg p-4 shadow">
+            <h3 className="font-semibold text-lg">{cat.name}</h3>
+            <p className="text-gray-600 text-sm">{cat.description || 'Sin descripción'}</p>
+            <span className={`inline-block mt-2 px-2 py-1 rounded text-xs ${
+              cat.isVisible ? 'bg-green-100 text-green-800' : 'bg-red-100 text-red-800'
+            }`}>
+              {cat.isVisible ? 'Visible' : 'Oculta'}
+            </span>
+          </div>
+        ))}
+      </div>
+
+      {categories.length === 0 && (
+        <p className="text-center text-gray-500">No hay categorías registradas</p>
+      )}
+    </div>
+  );
+}
+```
+
+---
+
+## PASO 3: REGISTRAR RUTA DE CATEGORÍAS
+
+**Editar archivo**: `client/src/App.tsx`
+
+Buscar la sección de rutas y agregar:
+
+```tsx
+import CategoryManager from './pages/admin/CategoryManager';
+
+// Dentro de las rutas, agregar:
+<Route path="/admin/categorias" element={<CategoryManager />} />
+```
+
+---
+
+## PASO 4: AGREGAR CONTENIDO A TABS
+
+**Editar archivo**: `client/src/pages/FieldAssistant.tsx`
+
+Buscar los `<TabsContent>` y modificar:
+
+### Tab Pre-Cotización (value="prequote"):
+
+```tsx
+<TabsContent value="prequote">
+  <div className="border rounded-lg p-6 shadow">
+    <h2 className="text-2xl font-bold mb-4">Pre-Cotización Rápida</h2>
+    <p className="text-gray-600 mb-6">Selecciona el diámetro y longitud para buscar productos</p>
+
+    <div className="space-y-4">
+      <div>
+        <label className="block text-sm font-medium mb-2">Diámetro Nominal</label>
+        <select className="w-full p-3 border rounded-lg">
+          <option value="">Seleccionar DN...</option>
+          <option value="DN20">DN20</option>
+          <option value="DN25">DN25</option>
+          <option value="DN32">DN32</option>
+          <option value="DN40">DN40</option>
+          <option value="DN50">DN50</option>
+          <option value="DN63">DN63</option>
+          <option value="DN75">DN75</option>
+          <option value="DN90">DN90</option>
+          <option value="DN110">DN110</option>
+        </select>
+      </div>
+
+      <div>
+        <label className="block text-sm font-medium mb-2">Longitud Total (metros)</label>
+        <input
+          type="number"
+          placeholder="Ej: 100"
+          className="w-full p-3 border rounded-lg"
+        />
+      </div>
+
+      <button className="w-full bg-blue-600 text-white py-3 rounded-lg hover:bg-blue-700">
+        Buscar Productos
+      </button>
+    </div>
+  </div>
+</TabsContent>
+```
+
+### Tab Chat IA (value="chat"):
+
+```tsx
+<TabsContent value="chat">
+  <div className="border rounded-lg p-6 shadow">
+    <h2 className="text-2xl font-bold mb-4">Chat con IA</h2>
+    <p className="text-gray-600 mb-4">Consulta sobre productos AIRpipe</p>
+
+    <div className="h-64 border rounded-lg p-4 mb-4 bg-gray-50 overflow-y-auto">
+      <p className="text-gray-400">Los mensajes aparecerán aquí...</p>
+    </div>
+
+    <div className="flex gap-2">
+      <input
+        type="text"
+        placeholder="Escribe tu pregunta..."
+        className="flex-1 p-3 border rounded-lg"
+      />
+      <button className="bg-blue-600 text-white px-6 py-3 rounded-lg hover:bg-blue-700">
+        Enviar
+      </button>
+    </div>
+  </div>
+</TabsContent>
+```
+
+---
+
+## VERIFICACIÓN FINAL
+
+Después de aplicar TODOS los cambios:
+
+1. **Reiniciar el servidor** (Stop + Run)
+
+2. **Probar Chat API**:
+```bash
+curl -X POST https://airpipe.replit.app/api/chat \
+  -H "Content-Type: application/json" \
+  -d '{"message":"hola"}'
+```
+✅ Esperado: Respuesta JSON sin error 401
+
+3. **Probar /admin/categorias**:
+   - Navegar a https://airpipe.replit.app/admin/categorias
+   - ✅ Esperado: Ver "Gestión de Categorías" con tarjetas
+
+4. **Probar Tabs**:
+   - Navegar a https://airpipe.replit.app/asistente
+   - Click en "Pre-Cotización" → ✅ Ver formulario con select y input
+   - Click en "Chat IA" → ✅ Ver área de chat con input y botón
+
+---
+
+## ARCHIVOS A MODIFICAR (RESUMEN)
+
+| # | Archivo | Acción |
+|---|---------|--------|
+| 1 | Replit Secrets | CREAR `OPENAI_API_KEY` con valor real |
+| 2 | `client/src/pages/admin/CategoryManager.tsx` | CREAR archivo nuevo |
+| 3 | `client/src/App.tsx` | AGREGAR import y ruta |
+| 4 | `client/src/pages/FieldAssistant.tsx` | MODIFICAR TabsContent |
+
+---
+
+**⚠️ IMPORTANTE**: Si ya aplicaste estos cambios antes, puede que no se hayan guardado o el deployment no se actualizó. Verifica que los archivos tengan el contenido correcto y haz un nuevo deploy.
+
+**Fecha**: 2 Febrero 2026
+**Ciclo de testing**: V6

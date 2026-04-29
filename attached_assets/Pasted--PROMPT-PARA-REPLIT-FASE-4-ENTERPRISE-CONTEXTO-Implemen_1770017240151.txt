@@ -1,0 +1,1399 @@
+# PROMPT PARA REPLIT - FASE 4: ENTERPRISE
+
+## CONTEXTO
+
+Implementación de características Enterprise para el Asistente AIRpipe:
+- **PWA (Progressive Web App):** Instalable en móviles, funciona offline
+- **Sizing Offline:** Calculadora funciona sin conexión a internet
+- **Analytics:** Métricas de uso, costos y rendimiento
+- **Dashboard:** Panel de estadísticas para administradores
+
+---
+
+## ARQUITECTURA FASE 4
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                         PWA LAYER                                │
+├─────────────────────────────────────────────────────────────────┤
+│  ┌─────────────┐  ┌─────────────┐  ┌─────────────┐              │
+│  │   Service   │  │   Cache     │  │   IndexedDB │              │
+│  │   Worker    │  │   Storage   │  │   (Offline) │              │
+│  └─────────────┘  └─────────────┘  └─────────────┘              │
+│         │                │                │                      │
+│         ▼                ▼                ▼                      │
+│  ┌──────────────────────────────────────────────────────────┐   │
+│  │                    OFFLINE CAPABLE                        │   │
+│  │  • Sizing Calculator (100% offline)                       │   │
+│  │  • Product Catalog (cached)                               │   │
+│  │  • Pending Quotes (sync when online)                      │   │
+│  └──────────────────────────────────────────────────────────┘   │
+└─────────────────────────────────────────────────────────────────┘
+                              │
+                              ▼
+┌─────────────────────────────────────────────────────────────────┐
+│                      ANALYTICS LAYER                             │
+├─────────────────────────────────────────────────────────────────┤
+│  ┌─────────────┐  ┌─────────────┐  ┌─────────────┐              │
+│  │   Usage     │  │   Cost      │  │   Performance│             │
+│  │   Tracking  │  │   Tracking  │  │   Metrics    │             │
+│  └─────────────┘  └─────────────┘  └─────────────┘              │
+│         │                │                │                      │
+│         ▼                ▼                ▼                      │
+│  ┌──────────────────────────────────────────────────────────┐   │
+│  │                  ADMIN DASHBOARD                          │   │
+│  │  • Queries por día/semana/mes                             │   │
+│  │  • Costos de API (OpenAI, embeddings)                     │   │
+│  │  • Top preguntas frecuentes                               │   │
+│  │  • Rendimiento RAG (scores, tiempos)                      │   │
+│  └──────────────────────────────────────────────────────────┘   │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## TAREA 1: CONFIGURAR PWA
+
+### 1.1 Crear manifest.json
+
+Crear `client/public/manifest.json`:
+
+```json
+{
+  "name": "AIRpipe Asistente de Campo",
+  "short_name": "AIRpipe",
+  "description": "Asistente técnico para dimensionamiento y cotizaciones de sistemas de aire comprimido",
+  "start_url": "/asistente",
+  "display": "standalone",
+  "background_color": "#0f172a",
+  "theme_color": "#2563eb",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "/icons/icon-72x72.png",
+      "sizes": "72x72",
+      "type": "image/png",
+      "purpose": "maskable any"
+    },
+    {
+      "src": "/icons/icon-96x96.png",
+      "sizes": "96x96",
+      "type": "image/png",
+      "purpose": "maskable any"
+    },
+    {
+      "src": "/icons/icon-128x128.png",
+      "sizes": "128x128",
+      "type": "image/png",
+      "purpose": "maskable any"
+    },
+    {
+      "src": "/icons/icon-144x144.png",
+      "sizes": "144x144",
+      "type": "image/png",
+      "purpose": "maskable any"
+    },
+    {
+      "src": "/icons/icon-152x152.png",
+      "sizes": "152x152",
+      "type": "image/png",
+      "purpose": "maskable any"
+    },
+    {
+      "src": "/icons/icon-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "maskable any"
+    },
+    {
+      "src": "/icons/icon-384x384.png",
+      "sizes": "384x384",
+      "type": "image/png",
+      "purpose": "maskable any"
+    },
+    {
+      "src": "/icons/icon-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable any"
+    }
+  ],
+  "categories": ["business", "productivity", "utilities"],
+  "shortcuts": [
+    {
+      "name": "Calculadora Sizing",
+      "short_name": "Sizing",
+      "description": "Calcular diámetro de tubería",
+      "url": "/asistente?tab=sizing",
+      "icons": [{ "src": "/icons/sizing-96x96.png", "sizes": "96x96" }]
+    },
+    {
+      "name": "Nueva Cotización",
+      "short_name": "Cotizar",
+      "description": "Crear pre-cotización",
+      "url": "/asistente?tab=prequote",
+      "icons": [{ "src": "/icons/quote-96x96.png", "sizes": "96x96" }]
+    }
+  ]
+}
+```
+
+### 1.2 Agregar meta tags al HTML
+
+En `client/index.html`, agregar en el `<head>`:
+
+```html
+<!-- PWA Meta Tags -->
+<link rel="manifest" href="/manifest.json">
+<meta name="theme-color" content="#2563eb">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="AIRpipe">
+<link rel="apple-touch-icon" href="/icons/icon-152x152.png">
+
+<!-- Splash screens para iOS -->
+<link rel="apple-touch-startup-image" href="/splash/splash-640x1136.png" media="(device-width: 320px) and (device-height: 568px)">
+<link rel="apple-touch-startup-image" href="/splash/splash-750x1334.png" media="(device-width: 375px) and (device-height: 667px)">
+<link rel="apple-touch-startup-image" href="/splash/splash-1242x2208.png" media="(device-width: 414px) and (device-height: 736px)">
+```
+
+---
+
+## TAREA 2: CREAR SERVICE WORKER
+
+Crear `client/public/sw.js`:
+
+```javascript
+// client/public/sw.js
+
+const CACHE_NAME = 'airpipe-v1';
+const OFFLINE_URL = '/offline.html';
+
+// Recursos para cachear inmediatamente
+const PRECACHE_ASSETS = [
+  '/',
+  '/asistente',
+  '/offline.html',
+  '/manifest.json',
+  '/icons/icon-192x192.png',
+  '/icons/icon-512x512.png',
+];
+
+// Recursos de la API para cachear dinámicamente
+const API_CACHE_ROUTES = [
+  '/api/assistant/features',
+  '/api/products',
+];
+
+// Instalar Service Worker
+self.addEventListener('install', (event) => {
+  console.log('[SW] Installing...');
+  event.waitUntil(
+    caches.open(CACHE_NAME).then((cache) => {
+      console.log('[SW] Precaching assets');
+      return cache.addAll(PRECACHE_ASSETS);
+    })
+  );
+  self.skipWaiting();
+});
+
+// Activar y limpiar caches antiguos
+self.addEventListener('activate', (event) => {
+  console.log('[SW] Activating...');
+  event.waitUntil(
+    caches.keys().then((cacheNames) => {
+      return Promise.all(
+        cacheNames
+          .filter((name) => name !== CACHE_NAME)
+          .map((name) => caches.delete(name))
+      );
+    })
+  );
+  self.clients.claim();
+});
+
+// Estrategia de fetch
+self.addEventListener('fetch', (event) => {
+  const { request } = event;
+  const url = new URL(request.url);
+
+  // Solo manejar requests del mismo origen
+  if (url.origin !== location.origin) return;
+
+  // API requests: Network first, fallback to cache
+  if (url.pathname.startsWith('/api/')) {
+    event.respondWith(networkFirstStrategy(request));
+    return;
+  }
+
+  // Assets estáticos: Cache first, fallback to network
+  event.respondWith(cacheFirstStrategy(request));
+});
+
+// Network First (para API)
+async function networkFirstStrategy(request) {
+  try {
+    const networkResponse = await fetch(request);
+
+    // Cachear respuestas exitosas de rutas específicas
+    if (networkResponse.ok && shouldCacheApiResponse(request.url)) {
+      const cache = await caches.open(CACHE_NAME);
+      cache.put(request, networkResponse.clone());
+    }
+
+    return networkResponse;
+  } catch (error) {
+    console.log('[SW] Network failed, trying cache:', request.url);
+    const cachedResponse = await caches.match(request);
+    if (cachedResponse) {
+      return cachedResponse;
+    }
+
+    // Si es una página, mostrar página offline
+    if (request.mode === 'navigate') {
+      return caches.match(OFFLINE_URL);
+    }
+
+    throw error;
+  }
+}
+
+// Cache First (para assets)
+async function cacheFirstStrategy(request) {
+  const cachedResponse = await caches.match(request);
+  if (cachedResponse) {
+    return cachedResponse;
+  }
+
+  try {
+    const networkResponse = await fetch(request);
+
+    // Cachear assets estáticos
+    if (networkResponse.ok) {
+      const cache = await caches.open(CACHE_NAME);
+      cache.put(request, networkResponse.clone());
+    }
+
+    return networkResponse;
+  } catch (error) {
+    // Si es navegación, mostrar página offline
+    if (request.mode === 'navigate') {
+      return caches.match(OFFLINE_URL);
+    }
+    throw error;
+  }
+}
+
+function shouldCacheApiResponse(url) {
+  return API_CACHE_ROUTES.some(route => url.includes(route));
+}
+
+// Manejar mensajes del cliente
+self.addEventListener('message', (event) => {
+  if (event.data === 'skipWaiting') {
+    self.skipWaiting();
+  }
+});
+
+// Sincronización en background (para cotizaciones pendientes)
+self.addEventListener('sync', (event) => {
+  if (event.tag === 'sync-pending-quotes') {
+    event.waitUntil(syncPendingQuotes());
+  }
+});
+
+async function syncPendingQuotes() {
+  // Obtener cotizaciones pendientes de IndexedDB
+  // y enviarlas al servidor
+  console.log('[SW] Syncing pending quotes...');
+}
+```
+
+---
+
+## TAREA 3: CREAR PÁGINA OFFLINE
+
+Crear `client/public/offline.html`:
+
+```html
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>AIRpipe - Sin Conexión</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%);
+      color: white;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .container {
+      text-align: center;
+      max-width: 400px;
+    }
+    .icon {
+      font-size: 64px;
+      margin-bottom: 20px;
+    }
+    h1 {
+      font-size: 24px;
+      margin-bottom: 10px;
+      color: #60a5fa;
+    }
+    p {
+      color: #94a3b8;
+      margin-bottom: 30px;
+      line-height: 1.6;
+    }
+    .offline-tools {
+      background: rgba(255,255,255,0.1);
+      border-radius: 12px;
+      padding: 20px;
+      margin-bottom: 20px;
+    }
+    .offline-tools h2 {
+      font-size: 16px;
+      color: #60a5fa;
+      margin-bottom: 15px;
+    }
+    .tool-btn {
+      display: block;
+      width: 100%;
+      padding: 15px;
+      margin-bottom: 10px;
+      background: #2563eb;
+      color: white;
+      border: none;
+      border-radius: 8px;
+      font-size: 16px;
+      cursor: pointer;
+      transition: background 0.2s;
+    }
+    .tool-btn:hover {
+      background: #1d4ed8;
+    }
+    .tool-btn:last-child {
+      margin-bottom: 0;
+    }
+    .retry-btn {
+      background: transparent;
+      border: 1px solid #60a5fa;
+      color: #60a5fa;
+      padding: 12px 24px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-size: 14px;
+    }
+    .retry-btn:hover {
+      background: rgba(96, 165, 250, 0.1);
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="icon">📡</div>
+    <h1>Sin conexión a internet</h1>
+    <p>No te preocupes, algunas herramientas siguen disponibles.</p>
+
+    <div class="offline-tools">
+      <h2>🔧 Herramientas Offline</h2>
+      <button class="tool-btn" onclick="openSizing()">
+        📐 Calculadora de Sizing
+      </button>
+      <button class="tool-btn" onclick="openCatalog()">
+        📋 Catálogo de Productos
+      </button>
+    </div>
+
+    <button class="retry-btn" onclick="location.reload()">
+      🔄 Reintentar conexión
+    </button>
+  </div>
+
+  <script>
+    function openSizing() {
+      window.location.href = '/asistente?tab=sizing&offline=true';
+    }
+    function openCatalog() {
+      window.location.href = '/productos?offline=true';
+    }
+
+    // Detectar cuando vuelve la conexión
+    window.addEventListener('online', () => {
+      location.reload();
+    });
+  </script>
+</body>
+</html>
+```
+
+---
+
+## TAREA 4: REGISTRAR SERVICE WORKER
+
+Crear `client/src/lib/pwa.ts`:
+
+```typescript
+// client/src/lib/pwa.ts
+
+export async function registerServiceWorker(): Promise<ServiceWorkerRegistration | null> {
+  if (!('serviceWorker' in navigator)) {
+    console.log('[PWA] Service Workers not supported');
+    return null;
+  }
+
+  try {
+    const registration = await navigator.serviceWorker.register('/sw.js', {
+      scope: '/',
+    });
+
+    console.log('[PWA] Service Worker registered:', registration.scope);
+
+    // Manejar actualizaciones
+    registration.addEventListener('updatefound', () => {
+      const newWorker = registration.installing;
+      if (newWorker) {
+        newWorker.addEventListener('statechange', () => {
+          if (newWorker.state === 'installed' && navigator.serviceWorker.controller) {
+            // Nueva versión disponible
+            showUpdateNotification();
+          }
+        });
+      }
+    });
+
+    return registration;
+  } catch (error) {
+    console.error('[PWA] Service Worker registration failed:', error);
+    return null;
+  }
+}
+
+function showUpdateNotification() {
+  // Mostrar notificación de actualización disponible
+  if (confirm('Nueva versión disponible. ¿Actualizar ahora?')) {
+    window.location.reload();
+  }
+}
+
+// Verificar estado de conexión
+export function isOnline(): boolean {
+  return navigator.onLine;
+}
+
+// Listener para cambios de conexión
+export function onConnectionChange(callback: (online: boolean) => void): () => void {
+  const handleOnline = () => callback(true);
+  const handleOffline = () => callback(false);
+
+  window.addEventListener('online', handleOnline);
+  window.addEventListener('offline', handleOffline);
+
+  return () => {
+    window.removeEventListener('online', handleOnline);
+    window.removeEventListener('offline', handleOffline);
+  };
+}
+
+// Solicitar permiso de notificaciones
+export async function requestNotificationPermission(): Promise<boolean> {
+  if (!('Notification' in window)) {
+    return false;
+  }
+
+  const permission = await Notification.requestPermission();
+  return permission === 'granted';
+}
+
+// Verificar si está instalado como PWA
+export function isInstalledPWA(): boolean {
+  return window.matchMedia('(display-mode: standalone)').matches ||
+         (window.navigator as any).standalone === true;
+}
+```
+
+---
+
+## TAREA 5: SIZING OFFLINE CON INDEXEDDB
+
+Crear `client/src/lib/offline-storage.ts`:
+
+```typescript
+// client/src/lib/offline-storage.ts
+
+const DB_NAME = 'airpipe-offline';
+const DB_VERSION = 1;
+
+interface PendingQuote {
+  id: string;
+  data: any;
+  createdAt: Date;
+  synced: boolean;
+}
+
+interface CachedProduct {
+  sku: string;
+  data: any;
+  cachedAt: Date;
+}
+
+let db: IDBDatabase | null = null;
+
+export async function initOfflineDB(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open(DB_NAME, DB_VERSION);
+
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      db = request.result;
+      resolve(db);
+    };
+
+    request.onupgradeneeded = (event) => {
+      const database = (event.target as IDBOpenDBRequest).result;
+
+      // Store para cotizaciones pendientes
+      if (!database.objectStoreNames.contains('pendingQuotes')) {
+        const quoteStore = database.createObjectStore('pendingQuotes', { keyPath: 'id' });
+        quoteStore.createIndex('synced', 'synced', { unique: false });
+        quoteStore.createIndex('createdAt', 'createdAt', { unique: false });
+      }
+
+      // Store para productos cacheados
+      if (!database.objectStoreNames.contains('products')) {
+        const productStore = database.createObjectStore('products', { keyPath: 'sku' });
+        productStore.createIndex('cachedAt', 'cachedAt', { unique: false });
+      }
+
+      // Store para historial de sizing
+      if (!database.objectStoreNames.contains('sizingHistory')) {
+        const sizingStore = database.createObjectStore('sizingHistory', { keyPath: 'id', autoIncrement: true });
+        sizingStore.createIndex('createdAt', 'createdAt', { unique: false });
+      }
+    };
+  });
+}
+
+// ═══════════════════════════════════════════════════════════════
+// COTIZACIONES PENDIENTES
+// ═══════════════════════════════════════════════════════════════
+
+export async function savePendingQuote(quote: Omit<PendingQuote, 'id' | 'createdAt' | 'synced'>): Promise<string> {
+  const database = db || await initOfflineDB();
+
+  const pendingQuote: PendingQuote = {
+    id: `quote-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,
+    data: quote.data,
+    createdAt: new Date(),
+    synced: false,
+  };
+
+  return new Promise((resolve, reject) => {
+    const transaction = database.transaction(['pendingQuotes'], 'readwrite');
+    const store = transaction.objectStore('pendingQuotes');
+    const request = store.add(pendingQuote);
+
+    request.onsuccess = () => resolve(pendingQuote.id);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+export async function getPendingQuotes(): Promise<PendingQuote[]> {
+  const database = db || await initOfflineDB();
+
+  return new Promise((resolve, reject) => {
+    const transaction = database.transaction(['pendingQuotes'], 'readonly');
+    const store = transaction.objectStore('pendingQuotes');
+    const index = store.index('synced');
+    const request = index.getAll(IDBKeyRange.only(false));
+
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+export async function markQuoteSynced(id: string): Promise<void> {
+  const database = db || await initOfflineDB();
+
+  return new Promise((resolve, reject) => {
+    const transaction = database.transaction(['pendingQuotes'], 'readwrite');
+    const store = transaction.objectStore('pendingQuotes');
+    const getRequest = store.get(id);
+
+    getRequest.onsuccess = () => {
+      const quote = getRequest.result;
+      if (quote) {
+        quote.synced = true;
+        const updateRequest = store.put(quote);
+        updateRequest.onsuccess = () => resolve();
+        updateRequest.onerror = () => reject(updateRequest.error);
+      } else {
+        resolve();
+      }
+    };
+    getRequest.onerror = () => reject(getRequest.error);
+  });
+}
+
+// ═══════════════════════════════════════════════════════════════
+// PRODUCTOS CACHEADOS
+// ═══════════════════════════════════════════════════════════════
+
+export async function cacheProducts(products: any[]): Promise<void> {
+  const database = db || await initOfflineDB();
+
+  return new Promise((resolve, reject) => {
+    const transaction = database.transaction(['products'], 'readwrite');
+    const store = transaction.objectStore('products');
+
+    products.forEach((product) => {
+      store.put({
+        sku: product.codigo || product.sku,
+        data: product,
+        cachedAt: new Date(),
+      });
+    });
+
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = () => reject(transaction.error);
+  });
+}
+
+export async function getCachedProducts(): Promise<any[]> {
+  const database = db || await initOfflineDB();
+
+  return new Promise((resolve, reject) => {
+    const transaction = database.transaction(['products'], 'readonly');
+    const store = transaction.objectStore('products');
+    const request = store.getAll();
+
+    request.onsuccess = () => {
+      const products = request.result.map((item: CachedProduct) => item.data);
+      resolve(products);
+    };
+    request.onerror = () => reject(request.error);
+  });
+}
+
+// ═══════════════════════════════════════════════════════════════
+// HISTORIAL DE SIZING
+// ═══════════════════════════════════════════════════════════════
+
+export async function saveSizingResult(input: any, result: any): Promise<void> {
+  const database = db || await initOfflineDB();
+
+  return new Promise((resolve, reject) => {
+    const transaction = database.transaction(['sizingHistory'], 'readwrite');
+    const store = transaction.objectStore('sizingHistory');
+    const request = store.add({
+      input,
+      result,
+      createdAt: new Date(),
+    });
+
+    request.onsuccess = () => resolve();
+    request.onerror = () => reject(request.error);
+  });
+}
+
+export async function getSizingHistory(limit: number = 10): Promise<any[]> {
+  const database = db || await initOfflineDB();
+
+  return new Promise((resolve, reject) => {
+    const transaction = database.transaction(['sizingHistory'], 'readonly');
+    const store = transaction.objectStore('sizingHistory');
+    const index = store.index('createdAt');
+    const request = index.openCursor(null, 'prev');
+
+    const results: any[] = [];
+
+    request.onsuccess = (event) => {
+      const cursor = (event.target as IDBRequest).result;
+      if (cursor && results.length < limit) {
+        results.push(cursor.value);
+        cursor.continue();
+      } else {
+        resolve(results);
+      }
+    };
+    request.onerror = () => reject(request.error);
+  });
+}
+
+// ═══════════════════════════════════════════════════════════════
+// SINCRONIZACIÓN
+// ═══════════════════════════════════════════════════════════════
+
+export async function syncPendingData(): Promise<{ synced: number; failed: number }> {
+  const pendingQuotes = await getPendingQuotes();
+  let synced = 0;
+  let failed = 0;
+
+  for (const quote of pendingQuotes) {
+    try {
+      const response = await fetch('/api/assistant/prequote', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(quote.data),
+      });
+
+      if (response.ok) {
+        await markQuoteSynced(quote.id);
+        synced++;
+      } else {
+        failed++;
+      }
+    } catch (error) {
+      failed++;
+    }
+  }
+
+  return { synced, failed };
+}
+```
+
+---
+
+## TAREA 6: SISTEMA DE ANALYTICS
+
+Crear `server/services/analytics/tracker.ts`:
+
+```typescript
+// server/services/analytics/tracker.ts
+
+import { db } from '../../db';
+
+interface AnalyticsEvent {
+  type: 'chat' | 'sizing' | 'prequote' | 'rag_search' | 'page_view';
+  userId?: string;
+  sessionId: string;
+  data: any;
+  timestamp: Date;
+}
+
+interface UsageStats {
+  totalQueries: number;
+  queriesByType: Record<string, number>;
+  avgResponseTime: number;
+  topQuestions: Array<{ question: string; count: number }>;
+  ragUsage: {
+    totalSearches: number;
+    avgChunksRetrieved: number;
+    avgScore: number;
+  };
+  costs: {
+    embeddings: number;
+    llm: number;
+    total: number;
+  };
+}
+
+// Tracking de costos
+const COSTS = {
+  embedding: 0.00002,      // $0.02 / 1M tokens
+  gpt4o_input: 0.0025,     // $2.50 / 1M tokens
+  gpt4o_output: 0.01,      // $10 / 1M tokens
+};
+
+/**
+ * Registrar evento de analytics
+ */
+export async function trackEvent(event: Omit<AnalyticsEvent, 'timestamp'>): Promise<void> {
+  try {
+    await db.query(
+      `INSERT INTO analytics_events (type, user_id, session_id, data, created_at)
+       VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP)`,
+      [event.type, event.userId, event.sessionId, JSON.stringify(event.data)]
+    );
+  } catch (error) {
+    console.error('Error tracking event:', error);
+  }
+}
+
+/**
+ * Registrar uso de chat
+ */
+export async function trackChatUsage(params: {
+  userId?: string;
+  sessionId: string;
+  message: string;
+  responseTime: number;
+  tokensIn: number;
+  tokensOut: number;
+  usedRag: boolean;
+  ragScore?: number;
+  ragChunks?: number;
+}): Promise<void> {
+  const cost =
+    (params.tokensIn * COSTS.gpt4o_input / 1000) +
+    (params.tokensOut * COSTS.gpt4o_output / 1000);
+
+  await trackEvent({
+    type: 'chat',
+    userId: params.userId,
+    sessionId: params.sessionId,
+    data: {
+      messageLength: params.message.length,
+      responseTime: params.responseTime,
+      tokensIn: params.tokensIn,
+      tokensOut: params.tokensOut,
+      cost,
+      usedRag: params.usedRag,
+      ragScore: params.ragScore,
+      ragChunks: params.ragChunks,
+    },
+  });
+}
+
+/**
+ * Registrar uso de sizing
+ */
+export async function trackSizingUsage(params: {
+  userId?: string;
+  sessionId: string;
+  input: any;
+  result: any;
+  source: 'form' | 'chat';
+}): Promise<void> {
+  await trackEvent({
+    type: 'sizing',
+    userId: params.userId,
+    sessionId: params.sessionId,
+    data: {
+      input: params.input,
+      recommendedDn: params.result?.recommended?.dn,
+      source: params.source,
+    },
+  });
+}
+
+/**
+ * Registrar uso de RAG
+ */
+export async function trackRagUsage(params: {
+  sessionId: string;
+  query: string;
+  chunksRetrieved: number;
+  avgScore: number;
+  embeddingTokens: number;
+}): Promise<void> {
+  const cost = params.embeddingTokens * COSTS.embedding / 1000;
+
+  await trackEvent({
+    type: 'rag_search',
+    sessionId: params.sessionId,
+    data: {
+      queryLength: params.query.length,
+      chunksRetrieved: params.chunksRetrieved,
+      avgScore: params.avgScore,
+      embeddingTokens: params.embeddingTokens,
+      cost,
+    },
+  });
+}
+
+/**
+ * Obtener estadísticas de uso
+ */
+export async function getUsageStats(period: 'day' | 'week' | 'month' = 'week'): Promise<UsageStats> {
+  const intervalMap = {
+    day: '1 day',
+    week: '7 days',
+    month: '30 days',
+  };
+  const interval = intervalMap[period];
+
+  // Total de queries
+  const totalResult = await db.query(
+    `SELECT COUNT(*) as total FROM analytics_events
+     WHERE created_at > NOW() - INTERVAL '${interval}'`
+  );
+
+  // Queries por tipo
+  const byTypeResult = await db.query(
+    `SELECT type, COUNT(*) as count FROM analytics_events
+     WHERE created_at > NOW() - INTERVAL '${interval}'
+     GROUP BY type`
+  );
+
+  // Tiempo de respuesta promedio
+  const avgTimeResult = await db.query(
+    `SELECT AVG((data->>'responseTime')::float) as avg_time
+     FROM analytics_events
+     WHERE type = 'chat' AND created_at > NOW() - INTERVAL '${interval}'`
+  );
+
+  // Top preguntas (simplificado)
+  const topQuestionsResult = await db.query(
+    `SELECT data->>'messageLength' as length, COUNT(*) as count
+     FROM analytics_events
+     WHERE type = 'chat' AND created_at > NOW() - INTERVAL '${interval}'
+     GROUP BY data->>'messageLength'
+     ORDER BY count DESC
+     LIMIT 10`
+  );
+
+  // Estadísticas de RAG
+  const ragResult = await db.query(
+    `SELECT
+       COUNT(*) as total,
+       AVG((data->>'chunksRetrieved')::float) as avg_chunks,
+       AVG((data->>'avgScore')::float) as avg_score
+     FROM analytics_events
+     WHERE type = 'rag_search' AND created_at > NOW() - INTERVAL '${interval}'`
+  );
+
+  // Costos
+  const costsResult = await db.query(
+    `SELECT
+       SUM(CASE WHEN type = 'rag_search' THEN (data->>'cost')::float ELSE 0 END) as embedding_cost,
+       SUM(CASE WHEN type = 'chat' THEN (data->>'cost')::float ELSE 0 END) as llm_cost
+     FROM analytics_events
+     WHERE created_at > NOW() - INTERVAL '${interval}'`
+  );
+
+  const queriesByType: Record<string, number> = {};
+  byTypeResult.rows.forEach((row: any) => {
+    queriesByType[row.type] = parseInt(row.count);
+  });
+
+  return {
+    totalQueries: parseInt(totalResult.rows[0]?.total || '0'),
+    queriesByType,
+    avgResponseTime: parseFloat(avgTimeResult.rows[0]?.avg_time || '0'),
+    topQuestions: [], // Simplificado
+    ragUsage: {
+      totalSearches: parseInt(ragResult.rows[0]?.total || '0'),
+      avgChunksRetrieved: parseFloat(ragResult.rows[0]?.avg_chunks || '0'),
+      avgScore: parseFloat(ragResult.rows[0]?.avg_score || '0'),
+    },
+    costs: {
+      embeddings: parseFloat(costsResult.rows[0]?.embedding_cost || '0'),
+      llm: parseFloat(costsResult.rows[0]?.llm_cost || '0'),
+      total: parseFloat(costsResult.rows[0]?.embedding_cost || '0') +
+             parseFloat(costsResult.rows[0]?.llm_cost || '0'),
+    },
+  };
+}
+
+export const analyticsService = {
+  trackEvent,
+  trackChatUsage,
+  trackSizingUsage,
+  trackRagUsage,
+  getUsageStats,
+};
+```
+
+---
+
+## TAREA 7: MIGRACIÓN DE BASE DE DATOS PARA ANALYTICS
+
+Ejecutar esta migración:
+
+```sql
+-- Tabla de eventos de analytics
+CREATE TABLE IF NOT EXISTS analytics_events (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  type VARCHAR(50) NOT NULL,
+  user_id UUID REFERENCES distributors(id) ON DELETE SET NULL,
+  session_id VARCHAR(100) NOT NULL,
+  data JSONB DEFAULT '{}',
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX idx_analytics_type ON analytics_events(type);
+CREATE INDEX idx_analytics_created ON analytics_events(created_at);
+CREATE INDEX idx_analytics_user ON analytics_events(user_id);
+CREATE INDEX idx_analytics_session ON analytics_events(session_id);
+
+-- Tabla de resumen diario (para consultas rápidas)
+CREATE TABLE IF NOT EXISTS analytics_daily_summary (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  date DATE NOT NULL UNIQUE,
+  total_queries INTEGER DEFAULT 0,
+  chat_queries INTEGER DEFAULT 0,
+  sizing_queries INTEGER DEFAULT 0,
+  prequote_queries INTEGER DEFAULT 0,
+  rag_searches INTEGER DEFAULT 0,
+  total_cost DECIMAL(10,4) DEFAULT 0,
+  avg_response_time DECIMAL(10,2) DEFAULT 0,
+  unique_users INTEGER DEFAULT 0,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX idx_daily_summary_date ON analytics_daily_summary(date);
+```
+
+---
+
+## TAREA 8: DASHBOARD DE ANALYTICS
+
+Crear `client/src/components/admin/AnalyticsDashboard.tsx`:
+
+```tsx
+// client/src/components/admin/AnalyticsDashboard.tsx
+
+import React, { useState, useEffect } from 'react';
+import {
+  BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer,
+  PieChart, Pie, Cell, LineChart, Line
+} from 'recharts';
+import {
+  MessageCircle, Calculator, FileText, Search,
+  DollarSign, Clock, Users, TrendingUp
+} from 'lucide-react';
+
+interface Stats {
+  totalQueries: number;
+  queriesByType: Record<string, number>;
+  avgResponseTime: number;
+  ragUsage: {
+    totalSearches: number;
+    avgChunksRetrieved: number;
+    avgScore: number;
+  };
+  costs: {
+    embeddings: number;
+    llm: number;
+    total: number;
+  };
+}
+
+const COLORS = ['#2563eb', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6'];
+
+export default function AnalyticsDashboard() {
+  const [stats, setStats] = useState<Stats | null>(null);
+  const [period, setPeriod] = useState<'day' | 'week' | 'month'>('week');
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    fetchStats();
+  }, [period]);
+
+  const fetchStats = async () => {
+    setLoading(true);
+    try {
+      const response = await fetch(`/api/admin/analytics?period=${period}`);
+      const data = await response.json();
+      if (data.success) {
+        setStats(data.stats);
+      }
+    } catch (error) {
+      console.error('Error fetching analytics:', error);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  if (loading || !stats) {
+    return <div className="p-8 text-center text-slate-400">Cargando estadísticas...</div>;
+  }
+
+  const typeData = Object.entries(stats.queriesByType).map(([type, count]) => ({
+    name: type,
+    value: count,
+  }));
+
+  return (
+    <div className="p-6 space-y-6">
+      {/* Header */}
+      <div className="flex items-center justify-between">
+        <div>
+          <h1 className="text-2xl font-bold text-white">Analytics Dashboard</h1>
+          <p className="text-slate-400">Métricas del Asistente AIRpipe</p>
+        </div>
+        <div className="flex gap-2">
+          {(['day', 'week', 'month'] as const).map((p) => (
+            <button
+              key={p}
+              onClick={() => setPeriod(p)}
+              className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors ${
+                period === p
+                  ? 'bg-blue-600 text-white'
+                  : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+              }`}
+            >
+              {p === 'day' ? 'Hoy' : p === 'week' ? 'Semana' : 'Mes'}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Stats Cards */}
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+        <StatCard
+          icon={<MessageCircle className="h-6 w-6" />}
+          label="Total Consultas"
+          value={stats.totalQueries.toLocaleString()}
+          color="blue"
+        />
+        <StatCard
+          icon={<Clock className="h-6 w-6" />}
+          label="Tiempo Promedio"
+          value={`${stats.avgResponseTime.toFixed(1)}s`}
+          color="green"
+        />
+        <StatCard
+          icon={<Search className="h-6 w-6" />}
+          label="Búsquedas RAG"
+          value={stats.ragUsage.totalSearches.toLocaleString()}
+          color="yellow"
+        />
+        <StatCard
+          icon={<DollarSign className="h-6 w-6" />}
+          label="Costo Total"
+          value={`$${stats.costs.total.toFixed(2)}`}
+          color="red"
+        />
+      </div>
+
+      {/* Charts */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        {/* Queries por tipo */}
+        <div className="bg-slate-800 rounded-xl p-6">
+          <h3 className="text-lg font-semibold text-white mb-4">Consultas por Tipo</h3>
+          <ResponsiveContainer width="100%" height={250}>
+            <PieChart>
+              <Pie
+                data={typeData}
+                cx="50%"
+                cy="50%"
+                innerRadius={60}
+                outerRadius={100}
+                paddingAngle={5}
+                dataKey="value"
+              >
+                {typeData.map((entry, index) => (
+                  <Cell key={entry.name} fill={COLORS[index % COLORS.length]} />
+                ))}
+              </Pie>
+              <Tooltip
+                contentStyle={{ backgroundColor: '#1e293b', border: 'none', borderRadius: '8px' }}
+                labelStyle={{ color: '#fff' }}
+              />
+            </PieChart>
+          </ResponsiveContainer>
+          <div className="flex flex-wrap justify-center gap-4 mt-4">
+            {typeData.map((entry, index) => (
+              <div key={entry.name} className="flex items-center gap-2">
+                <div
+                  className="w-3 h-3 rounded-full"
+                  style={{ backgroundColor: COLORS[index % COLORS.length] }}
+                />
+                <span className="text-sm text-slate-300">{entry.name}: {entry.value}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* Costos desglosados */}
+        <div className="bg-slate-800 rounded-xl p-6">
+          <h3 className="text-lg font-semibold text-white mb-4">Desglose de Costos</h3>
+          <div className="space-y-4">
+            <CostBar
+              label="Embeddings (OpenAI)"
+              value={stats.costs.embeddings}
+              total={stats.costs.total}
+              color="#10b981"
+            />
+            <CostBar
+              label="LLM (GPT-4o)"
+              value={stats.costs.llm}
+              total={stats.costs.total}
+              color="#2563eb"
+            />
+          </div>
+          <div className="mt-6 pt-4 border-t border-slate-700">
+            <div className="flex justify-between items-center">
+              <span className="text-slate-400">Costo total del período</span>
+              <span className="text-2xl font-bold text-white">${stats.costs.total.toFixed(2)}</span>
+            </div>
+            <p className="text-sm text-slate-500 mt-1">
+              Proyección mensual: ${(stats.costs.total * (period === 'day' ? 30 : period === 'week' ? 4 : 1)).toFixed(2)}
+            </p>
+          </div>
+        </div>
+      </div>
+
+      {/* RAG Performance */}
+      <div className="bg-slate-800 rounded-xl p-6">
+        <h3 className="text-lg font-semibold text-white mb-4">Rendimiento RAG</h3>
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+          <div className="text-center">
+            <p className="text-3xl font-bold text-blue-400">{stats.ragUsage.totalSearches}</p>
+            <p className="text-slate-400">Búsquedas totales</p>
+          </div>
+          <div className="text-center">
+            <p className="text-3xl font-bold text-green-400">{stats.ragUsage.avgChunksRetrieved.toFixed(1)}</p>
+            <p className="text-slate-400">Chunks promedio</p>
+          </div>
+          <div className="text-center">
+            <p className="text-3xl font-bold text-yellow-400">{(stats.ragUsage.avgScore * 100).toFixed(0)}%</p>
+            <p className="text-slate-400">Score promedio</p>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function StatCard({ icon, label, value, color }: {
+  icon: React.ReactNode;
+  label: string;
+  value: string;
+  color: 'blue' | 'green' | 'yellow' | 'red'
+}) {
+  const colors = {
+    blue: 'bg-blue-500/10 text-blue-400',
+    green: 'bg-green-500/10 text-green-400',
+    yellow: 'bg-yellow-500/10 text-yellow-400',
+    red: 'bg-red-500/10 text-red-400',
+  };
+
+  return (
+    <div className="bg-slate-800 rounded-xl p-6">
+      <div className={`w-12 h-12 rounded-lg flex items-center justify-center ${colors[color]} mb-4`}>
+        {icon}
+      </div>
+      <p className="text-2xl font-bold text-white">{value}</p>
+      <p className="text-slate-400 text-sm">{label}</p>
+    </div>
+  );
+}
+
+function CostBar({ label, value, total, color }: {
+  label: string;
+  value: number;
+  total: number;
+  color: string
+}) {
+  const percentage = total > 0 ? (value / total) * 100 : 0;
+
+  return (
+    <div>
+      <div className="flex justify-between text-sm mb-1">
+        <span className="text-slate-300">{label}</span>
+        <span className="text-white font-medium">${value.toFixed(2)}</span>
+      </div>
+      <div className="h-2 bg-slate-700 rounded-full overflow-hidden">
+        <div
+          className="h-full rounded-full transition-all duration-500"
+          style={{ width: `${percentage}%`, backgroundColor: color }}
+        />
+      </div>
+    </div>
+  );
+}
+```
+
+---
+
+## TAREA 9: ENDPOINT DE ANALYTICS PARA ADMIN
+
+Agregar a `server/routes/admin.ts`:
+
+```typescript
+// server/routes/admin.ts
+
+import express from 'express';
+import { analyticsService } from '../services/analytics/tracker';
+
+const router = express.Router();
+
+// Middleware para verificar rol admin
+function requireAdmin(req: any, res: any, next: any) {
+  if (req.user?.role !== 'admin' && req.user?.role !== 'superadmin') {
+    return res.status(403).json({ success: false, error: 'Acceso denegado' });
+  }
+  next();
+}
+
+/**
+ * GET /api/admin/analytics
+ * Obtener estadísticas de uso
+ */
+router.get('/analytics', requireAdmin, async (req, res) => {
+  try {
+    const period = (req.query.period as 'day' | 'week' | 'month') || 'week';
+    const stats = await analyticsService.getUsageStats(period);
+
+    res.json({ success: true, stats });
+  } catch (error) {
+    console.error('Error fetching analytics:', error);
+    res.status(500).json({ success: false, error: 'Error obteniendo estadísticas' });
+  }
+});
+
+export default router;
+```
+
+---
+
+## TAREA 10: INTEGRAR PWA EN LA APP
+
+En `client/src/App.tsx` o `main.tsx`:
+
+```typescript
+import { registerServiceWorker, initOfflineDB } from './lib/pwa';
+import { initOfflineDB } from './lib/offline-storage';
+
+// Al iniciar la app
+useEffect(() => {
+  // Registrar Service Worker
+  registerServiceWorker();
+
+  // Inicializar IndexedDB para offline
+  initOfflineDB();
+}, []);
+```
+
+---
+
+## VERIFICACIÓN FINAL
+
+1. **PWA instalable:**
+   - Abrir en Chrome móvil → Menú → "Agregar a pantalla de inicio"
+
+2. **Modo offline:**
+   - Desconectar internet → La calculadora de sizing debe funcionar
+
+3. **Analytics:**
+   - Ir a `/admin/analytics` → Debe mostrar estadísticas
+
+4. **Sincronización:**
+   - Crear cotización offline → Reconectar → Debe sincronizar
+
+---
+
+## RESUMEN DE ARCHIVOS FASE 4
+
+```
+client/
+├── public/
+│   ├── manifest.json           # Configuración PWA
+│   ├── sw.js                   # Service Worker
+│   ├── offline.html            # Página offline
+│   └── icons/                  # Íconos PWA (crear)
+├── src/
+│   ├── lib/
+│   │   ├── pwa.ts              # Utilidades PWA
+│   │   └── offline-storage.ts  # IndexedDB
+│   └── components/
+│       └── admin/
+│           └── AnalyticsDashboard.tsx
+
+server/
+├── services/
+│   └── analytics/
+│       └── tracker.ts          # Sistema de analytics
+└── routes/
+    └── admin.ts                # Endpoints admin
+```

@@ -1,0 +1,995 @@
+🚀 PROMPT PARA REPLIT - FASE 5: CARGA DE CATÁLOGO DE PRODUCTOS
+
+## ⚠️ LECCIONES APRENDIDAS DE ERRORES ANTERIORES
+
+Antes de comenzar, aplicar estas reglas de robustez basadas en errores resueltos en producción:
+
+### Errores Críticos Resueltos
+
+| Er # ror | Causa | Solución Aplicada |
+|-------|-------|-------------------|
+| **BD Dev ≠ Prod** | Replit usa BDs separadas para dev y prod | Implementar seed automático al iniciar servidor |
+| **Embeddings 500** | Replit proxy no soporta /embeddings | Usar API directa de OpenAI para embeddings |
+| **pdf-parse v2** | API cambió: require `new PDFParse()`, `Uint8Array`, `load()` | Actualizar código a nueva API |
+| **CLI code en bundle** | `require.main === module` no funciona en bundle | Mover código CLI a scripts separados |
+| **bcrypt hash mismatch** | Hash generado en dev no existe en prod | Seed verifica y crea/actualiza users al inicio |
+
+### Reglas de Robustez Obligatorias
+
+```typescript
+// ═══════════════════════════════════════════════════════════════
+// REGLA 1: SIEMPRE usar fallbacks para API keys
+// ═══════════════════════════════════════════════════════════════
+const OPENAI_API_KEY = process.env.AI_INTEGRATIONS_OPENAI_API_KEY
+  || process.env.OPENAI_API_KEY;
+
+if (!OPENAI_API_KEY) {
+  throw new Error("OPENAI_API_KEY no configurada");
+}
+
+// ═══════════════════════════════════════════════════════════════
+// REGLA 2: SIEMPRE usar URL directa de OpenAI para embeddings
+// ═══════════════════════════════════════════════════════════════
+const openai = new OpenAI({
+  apiKey: OPENAI_API_KEY,
+  baseURL: "https://api.openai.com/v1"  // NO usar proxy de Replit
+});
+
+// ═══════════════════════════════════════════════════════════════
+// REGLA 3: NUNCA poner código CLI que se auto-ejecute
+// ═══════════════════════════════════════════════════════════════
+// ❌ MAL - Se ejecuta en producción
+if (require.main === module) {
+  runCLI();
+}
+
+// ✅ BIEN - Usar scripts separados en package.json
+// "scripts": { "seed": "npx tsx server/scripts/seed.ts" }
+
+// ═══════════════════════════════════════════════════════════════
+// REGLA 4: SIEMPRE implementar seed automático para datos críticos
+// ═══════════════════════════════════════════════════════════════
+// Al iniciar servidor:
+async function ensureSeedData() {
+  // Verificar y crear datos esenciales
+  const superadmin = await db.query.users.findFirst({
+    where: eq(users.email, 'admin@example.com')
+  });
+
+  if (!superadmin) {
+    // Crear con hash correcto
+    const hash = await bcrypt.hash('password', 10);
+    await db.insert(users).values({ ... });
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════
+// REGLA 5: SIEMPRE validar que las dependencias estén actualizadas
+// ═══════════════════════════════════════════════════════════════
+// pdf-parse v2 requiere:
+import PDFParse from 'pdf-parse';
+const parser = new PDFParse();
+const uint8Array = new Uint8Array(buffer);
+const result = await parser.load(uint8Array);
+```
+
+---
+
+## 📦 OBJETIVO: CARGAR CATÁLOGO DE PRODUCTOS AIRPIPE
+
+El sistema está operativo pero el catálogo de productos está vacío (0 productos). Necesitamos:
+
+1. Crear el seed de productos AIRpipe
+2. Asegurar que se ejecute automáticamente en producción
+3. Incluir todos los productos con precios y especificaciones
+
+---
+
+## TAREA 1: CREAR SEED DE PRODUCTOS
+
+Crear `server/scripts/seed-products.ts`:
+
+```typescript
+// server/scripts/seed-products.ts
+// ⚠️ IMPORTANTE: Este archivo NO debe auto-ejecutarse
+// Se llama desde el seed principal del servidor
+
+import { db } from '../db';
+import { products } from '@shared/schema';
+import { eq } from 'drizzle-orm';
+
+// Catálogo completo de productos AIRpipe
+const AIRPIPE_PRODUCTS = [
+  // ═══════════════════════════════════════════════════════════════
+  // TUBERÍA RECTA (por DN)
+  // ═══════════════════════════════════════════════════════════════
+  {
+    codigo: 'AP-T20-580',
+    descripcion: 'Tubería AIRpipe DN20 (3/4") - Tramo 5.8m',
+    dn: 20,
+    categoria: 'tuberia',
+    subcategoria: 'recta',
+    od_mm: 25.0,
+    id_mm: 21.2,
+    length_m: 5.8,
+    max_pressure_psi: 232,
+    precio_lista: 45.00,
+    unidad: 'tramo',
+  },
+  {
+    codigo: 'AP-T25-580',
+    descripcion: 'Tubería AIRpipe DN25 (1") - Tramo 5.8m',
+    dn: 25,
+    categoria: 'tuberia',
+    subcategoria: 'recta',
+    od_mm: 32.0,
+    id_mm: 28.0,
+    length_m: 5.8,
+    max_pressure_psi: 232,
+    precio_lista: 58.00,
+    unidad: 'tramo',
+  },
+  {
+    codigo: 'AP-T40-580',
+    descripcion: 'Tubería AIRpipe DN40 (1-1/2") - Tramo 5.8m',
+    dn: 40,
+    categoria: 'tuberia',
+    subcategoria: 'recta',
+    od_mm: 40.0,
+    id_mm: 35.9,
+    length_m: 5.8,
+    max_pressure_psi: 232,
+    precio_lista: 85.00,
+    unidad: 'tramo',
+  },
+  {
+    codigo: 'AP-T50-580',
+    descripcion: 'Tubería AIRpipe DN50 (2") - Tramo 5.8m',
+    dn: 50,
+    categoria: 'tuberia',
+    subcategoria: 'recta',
+    od_mm: 50.1,
+    id_mm: 45.7,
+    length_m: 5.8,
+    max_pressure_psi: 232,
+    precio_lista: 110.00,
+    unidad: 'tramo',
+  },
+  {
+    codigo: 'AP-T63-580',
+    descripcion: 'Tubería AIRpipe DN63 (2-1/2") - Tramo 5.8m',
+    dn: 63,
+    categoria: 'tuberia',
+    subcategoria: 'recta',
+    od_mm: 63.0,
+    id_mm: 58.2,
+    length_m: 5.8,
+    max_pressure_psi: 232,
+    precio_lista: 145.00,
+    unidad: 'tramo',
+  },
+  {
+    codigo: 'AP-T80-580',
+    descripcion: 'Tubería AIRpipe DN80 (3") - Tramo 5.8m',
+    dn: 80,
+    categoria: 'tuberia',
+    subcategoria: 'recta',
+    od_mm: 80.0,
+    id_mm: 74.8,
+    length_m: 5.8,
+    max_pressure_psi: 232,
+    precio_lista: 195.00,
+    unidad: 'tramo',
+  },
+  {
+    codigo: 'AP-T100-580',
+    descripcion: 'Tubería AIRpipe DN100 (4") - Tramo 5.8m',
+    dn: 100,
+    categoria: 'tuberia',
+    subcategoria: 'recta',
+    od_mm: 100.0,
+    id_mm: 94.4,
+    length_m: 5.8,
+    max_pressure_psi: 232,
+    precio_lista: 280.00,
+    unidad: 'tramo',
+  },
+  {
+    codigo: 'AP-T150-580',
+    descripcion: 'Tubería AIRpipe DN150 (6") - Tramo 5.8m',
+    dn: 150,
+    categoria: 'tuberia',
+    subcategoria: 'recta',
+    od_mm: 160.0,
+    id_mm: 153.6,
+    length_m: 5.8,
+    max_pressure_psi: 232,
+    precio_lista: 450.00,
+    unidad: 'tramo',
+  },
+  {
+    codigo: 'AP-T200-580',
+    descripcion: 'Tubería AIRpipe DN200 (8") - Tramo 5.8m',
+    dn: 200,
+    categoria: 'tuberia',
+    subcategoria: 'recta',
+    od_mm: 200.0,
+    id_mm: 193.2,
+    length_m: 5.8,
+    max_pressure_psi: 232,
+    precio_lista: 650.00,
+    unidad: 'tramo',
+  },
+
+  // ═══════════════════════════════════════════════════════════════
+  // CODOS 90°
+  // ═══════════════════════════════════════════════════════════════
+  {
+    codigo: 'AP-C90-20',
+    descripcion: 'Codo 90° AIRpipe DN20 (3/4")',
+    dn: 20,
+    categoria: 'conexion',
+    subcategoria: 'codo_90',
+    precio_lista: 12.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-C90-25',
+    descripcion: 'Codo 90° AIRpipe DN25 (1")',
+    dn: 25,
+    categoria: 'conexion',
+    subcategoria: 'codo_90',
+    precio_lista: 15.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-C90-40',
+    descripcion: 'Codo 90° AIRpipe DN40 (1-1/2")',
+    dn: 40,
+    categoria: 'conexion',
+    subcategoria: 'codo_90',
+    precio_lista: 22.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-C90-50',
+    descripcion: 'Codo 90° AIRpipe DN50 (2")',
+    dn: 50,
+    categoria: 'conexion',
+    subcategoria: 'codo_90',
+    precio_lista: 28.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-C90-63',
+    descripcion: 'Codo 90° AIRpipe DN63 (2-1/2")',
+    dn: 63,
+    categoria: 'conexion',
+    subcategoria: 'codo_90',
+    precio_lista: 38.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-C90-80',
+    descripcion: 'Codo 90° AIRpipe DN80 (3")',
+    dn: 80,
+    categoria: 'conexion',
+    subcategoria: 'codo_90',
+    precio_lista: 52.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-C90-100',
+    descripcion: 'Codo 90° AIRpipe DN100 (4")',
+    dn: 100,
+    categoria: 'conexion',
+    subcategoria: 'codo_90',
+    precio_lista: 75.00,
+    unidad: 'pieza',
+  },
+
+  // ═══════════════════════════════════════════════════════════════
+  // CODOS 45°
+  // ═══════════════════════════════════════════════════════════════
+  {
+    codigo: 'AP-C45-20',
+    descripcion: 'Codo 45° AIRpipe DN20 (3/4")',
+    dn: 20,
+    categoria: 'conexion',
+    subcategoria: 'codo_45',
+    precio_lista: 10.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-C45-25',
+    descripcion: 'Codo 45° AIRpipe DN25 (1")',
+    dn: 25,
+    categoria: 'conexion',
+    subcategoria: 'codo_45',
+    precio_lista: 13.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-C45-40',
+    descripcion: 'Codo 45° AIRpipe DN40 (1-1/2")',
+    dn: 40,
+    categoria: 'conexion',
+    subcategoria: 'codo_45',
+    precio_lista: 18.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-C45-50',
+    descripcion: 'Codo 45° AIRpipe DN50 (2")',
+    dn: 50,
+    categoria: 'conexion',
+    subcategoria: 'codo_45',
+    precio_lista: 24.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-C45-63',
+    descripcion: 'Codo 45° AIRpipe DN63 (2-1/2")',
+    dn: 63,
+    categoria: 'conexion',
+    subcategoria: 'codo_45',
+    precio_lista: 32.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-C45-80',
+    descripcion: 'Codo 45° AIRpipe DN80 (3")',
+    dn: 80,
+    categoria: 'conexion',
+    subcategoria: 'codo_45',
+    precio_lista: 45.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-C45-100',
+    descripcion: 'Codo 45° AIRpipe DN100 (4")',
+    dn: 100,
+    categoria: 'conexion',
+    subcategoria: 'codo_45',
+    precio_lista: 65.00,
+    unidad: 'pieza',
+  },
+
+  // ═══════════════════════════════════════════════════════════════
+  // TEES
+  // ═══════════════════════════════════════════════════════════════
+  {
+    codigo: 'AP-TEE-20',
+    descripcion: 'Tee AIRpipe DN20 (3/4")',
+    dn: 20,
+    categoria: 'conexion',
+    subcategoria: 'tee',
+    precio_lista: 18.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-TEE-25',
+    descripcion: 'Tee AIRpipe DN25 (1")',
+    dn: 25,
+    categoria: 'conexion',
+    subcategoria: 'tee',
+    precio_lista: 22.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-TEE-40',
+    descripcion: 'Tee AIRpipe DN40 (1-1/2")',
+    dn: 40,
+    categoria: 'conexion',
+    subcategoria: 'tee',
+    precio_lista: 32.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-TEE-50',
+    descripcion: 'Tee AIRpipe DN50 (2")',
+    dn: 50,
+    categoria: 'conexion',
+    subcategoria: 'tee',
+    precio_lista: 42.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-TEE-63',
+    descripcion: 'Tee AIRpipe DN63 (2-1/2")',
+    dn: 63,
+    categoria: 'conexion',
+    subcategoria: 'tee',
+    precio_lista: 55.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-TEE-80',
+    descripcion: 'Tee AIRpipe DN80 (3")',
+    dn: 80,
+    categoria: 'conexion',
+    subcategoria: 'tee',
+    precio_lista: 75.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-TEE-100',
+    descripcion: 'Tee AIRpipe DN100 (4")',
+    dn: 100,
+    categoria: 'conexion',
+    subcategoria: 'tee',
+    precio_lista: 105.00,
+    unidad: 'pieza',
+  },
+
+  // ═══════════════════════════════════════════════════════════════
+  // QUICK DROPS (Bajadas rápidas)
+  // ═══════════════════════════════════════════════════════════════
+  {
+    codigo: 'AP-QD-20',
+    descripcion: 'Quick Drop AIRpipe DN20 (3/4")',
+    dn: 20,
+    categoria: 'conexion',
+    subcategoria: 'quick_drop',
+    precio_lista: 45.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-QD-25',
+    descripcion: 'Quick Drop AIRpipe DN25 (1")',
+    dn: 25,
+    categoria: 'conexion',
+    subcategoria: 'quick_drop',
+    precio_lista: 52.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-QD-40',
+    descripcion: 'Quick Drop AIRpipe DN40 (1-1/2")',
+    dn: 40,
+    categoria: 'conexion',
+    subcategoria: 'quick_drop',
+    precio_lista: 68.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-QD-50',
+    descripcion: 'Quick Drop AIRpipe DN50 (2")',
+    dn: 50,
+    categoria: 'conexion',
+    subcategoria: 'quick_drop',
+    precio_lista: 85.00,
+    unidad: 'pieza',
+  },
+
+  // ═══════════════════════════════════════════════════════════════
+  // COPLES (Uniones)
+  // ═══════════════════════════════════════════════════════════════
+  {
+    codigo: 'AP-COP-20',
+    descripcion: 'Cople Unión AIRpipe DN20 (3/4")',
+    dn: 20,
+    categoria: 'conexion',
+    subcategoria: 'cople',
+    precio_lista: 8.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-COP-25',
+    descripcion: 'Cople Unión AIRpipe DN25 (1")',
+    dn: 25,
+    categoria: 'conexion',
+    subcategoria: 'cople',
+    precio_lista: 10.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-COP-40',
+    descripcion: 'Cople Unión AIRpipe DN40 (1-1/2")',
+    dn: 40,
+    categoria: 'conexion',
+    subcategoria: 'cople',
+    precio_lista: 14.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-COP-50',
+    descripcion: 'Cople Unión AIRpipe DN50 (2")',
+    dn: 50,
+    categoria: 'conexion',
+    subcategoria: 'cople',
+    precio_lista: 18.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-COP-63',
+    descripcion: 'Cople Unión AIRpipe DN63 (2-1/2")',
+    dn: 63,
+    categoria: 'conexion',
+    subcategoria: 'cople',
+    precio_lista: 24.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-COP-80',
+    descripcion: 'Cople Unión AIRpipe DN80 (3")',
+    dn: 80,
+    categoria: 'conexion',
+    subcategoria: 'cople',
+    precio_lista: 32.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-COP-100',
+    descripcion: 'Cople Unión AIRpipe DN100 (4")',
+    dn: 100,
+    categoria: 'conexion',
+    subcategoria: 'cople',
+    precio_lista: 45.00,
+    unidad: 'pieza',
+  },
+
+  // ═══════════════════════════════════════════════════════════════
+  // REDUCCIONES
+  // ═══════════════════════════════════════════════════════════════
+  {
+    codigo: 'AP-RED-25-20',
+    descripcion: 'Reducción AIRpipe DN25 a DN20',
+    dn: 25,
+    categoria: 'conexion',
+    subcategoria: 'reduccion',
+    precio_lista: 15.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-RED-40-25',
+    descripcion: 'Reducción AIRpipe DN40 a DN25',
+    dn: 40,
+    categoria: 'conexion',
+    subcategoria: 'reduccion',
+    precio_lista: 18.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-RED-50-40',
+    descripcion: 'Reducción AIRpipe DN50 a DN40',
+    dn: 50,
+    categoria: 'conexion',
+    subcategoria: 'reduccion',
+    precio_lista: 22.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-RED-63-50',
+    descripcion: 'Reducción AIRpipe DN63 a DN50',
+    dn: 63,
+    categoria: 'conexion',
+    subcategoria: 'reduccion',
+    precio_lista: 28.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-RED-80-63',
+    descripcion: 'Reducción AIRpipe DN80 a DN63',
+    dn: 80,
+    categoria: 'conexion',
+    subcategoria: 'reduccion',
+    precio_lista: 35.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-RED-100-80',
+    descripcion: 'Reducción AIRpipe DN100 a DN80',
+    dn: 100,
+    categoria: 'conexion',
+    subcategoria: 'reduccion',
+    precio_lista: 48.00,
+    unidad: 'pieza',
+  },
+
+  // ═══════════════════════════════════════════════════════════════
+  // BRIDAS Y SOPORTES
+  // ═══════════════════════════════════════════════════════════════
+  {
+    codigo: 'AP-BRI-20',
+    descripcion: 'Brida AIRpipe DN20 (3/4")',
+    dn: 20,
+    categoria: 'accesorio',
+    subcategoria: 'brida',
+    precio_lista: 25.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-BRI-25',
+    descripcion: 'Brida AIRpipe DN25 (1")',
+    dn: 25,
+    categoria: 'accesorio',
+    subcategoria: 'brida',
+    precio_lista: 28.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-BRI-40',
+    descripcion: 'Brida AIRpipe DN40 (1-1/2")',
+    dn: 40,
+    categoria: 'accesorio',
+    subcategoria: 'brida',
+    precio_lista: 35.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-BRI-50',
+    descripcion: 'Brida AIRpipe DN50 (2")',
+    dn: 50,
+    categoria: 'accesorio',
+    subcategoria: 'brida',
+    precio_lista: 42.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-SOP-20',
+    descripcion: 'Soporte de pared AIRpipe DN20 (3/4")',
+    dn: 20,
+    categoria: 'accesorio',
+    subcategoria: 'soporte',
+    precio_lista: 8.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-SOP-25',
+    descripcion: 'Soporte de pared AIRpipe DN25 (1")',
+    dn: 25,
+    categoria: 'accesorio',
+    subcategoria: 'soporte',
+    precio_lista: 9.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-SOP-40',
+    descripcion: 'Soporte de pared AIRpipe DN40 (1-1/2")',
+    dn: 40,
+    categoria: 'accesorio',
+    subcategoria: 'soporte',
+    precio_lista: 12.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-SOP-50',
+    descripcion: 'Soporte de pared AIRpipe DN50 (2")',
+    dn: 50,
+    categoria: 'accesorio',
+    subcategoria: 'soporte',
+    precio_lista: 15.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-SOP-63',
+    descripcion: 'Soporte de pared AIRpipe DN63 (2-1/2")',
+    dn: 63,
+    categoria: 'accesorio',
+    subcategoria: 'soporte',
+    precio_lista: 18.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-SOP-80',
+    descripcion: 'Soporte de pared AIRpipe DN80 (3")',
+    dn: 80,
+    categoria: 'accesorio',
+    subcategoria: 'soporte',
+    precio_lista: 22.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-SOP-100',
+    descripcion: 'Soporte de pared AIRpipe DN100 (4")',
+    dn: 100,
+    categoria: 'accesorio',
+    subcategoria: 'soporte',
+    precio_lista: 28.00,
+    unidad: 'pieza',
+  },
+
+  // ═══════════════════════════════════════════════════════════════
+  // VÁLVULAS DE BOLA
+  // ═══════════════════════════════════════════════════════════════
+  {
+    codigo: 'AP-VB-20',
+    descripcion: 'Válvula de Bola AIRpipe DN20 (3/4")',
+    dn: 20,
+    categoria: 'valvula',
+    subcategoria: 'bola',
+    precio_lista: 45.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-VB-25',
+    descripcion: 'Válvula de Bola AIRpipe DN25 (1")',
+    dn: 25,
+    categoria: 'valvula',
+    subcategoria: 'bola',
+    precio_lista: 55.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-VB-40',
+    descripcion: 'Válvula de Bola AIRpipe DN40 (1-1/2")',
+    dn: 40,
+    categoria: 'valvula',
+    subcategoria: 'bola',
+    precio_lista: 75.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-VB-50',
+    descripcion: 'Válvula de Bola AIRpipe DN50 (2")',
+    dn: 50,
+    categoria: 'valvula',
+    subcategoria: 'bola',
+    precio_lista: 95.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-VB-63',
+    descripcion: 'Válvula de Bola AIRpipe DN63 (2-1/2")',
+    dn: 63,
+    categoria: 'valvula',
+    subcategoria: 'bola',
+    precio_lista: 125.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-VB-80',
+    descripcion: 'Válvula de Bola AIRpipe DN80 (3")',
+    dn: 80,
+    categoria: 'valvula',
+    subcategoria: 'bola',
+    precio_lista: 165.00,
+    unidad: 'pieza',
+  },
+  {
+    codigo: 'AP-VB-100',
+    descripcion: 'Válvula de Bola AIRpipe DN100 (4")',
+    dn: 100,
+    categoria: 'valvula',
+    subcategoria: 'bola',
+    precio_lista: 225.00,
+    unidad: 'pieza',
+  },
+];
+
+/**
+ * Ejecutar seed de productos
+ * ⚠️ DISEÑADO para ser llamado desde el seed principal, NO auto-ejecutarse
+ */
+export async function seedProducts(): Promise<{ created: number; updated: number; skipped: number }> {
+  console.log('[SEED] Iniciando seed de productos AIRpipe...');
+
+  let created = 0;
+  let updated = 0;
+  let skipped = 0;
+
+  for (const product of AIRPIPE_PRODUCTS) {
+    try {
+      // Verificar si el producto ya existe
+      const existing = await db.query.products.findFirst({
+        where: eq(products.codigo, product.codigo)
+      });
+
+      if (existing) {
+        // Actualizar si el precio cambió
+        if (existing.precioLista !== product.precio_lista) {
+          await db.update(products)
+            .set({
+              descripcion: product.descripcion,
+              precioLista: product.precio_lista,
+              updatedAt: new Date(),
+            })
+            .where(eq(products.codigo, product.codigo));
+          updated++;
+          console.log(`[SEED] Actualizado: ${product.codigo}`);
+        } else {
+          skipped++;
+        }
+      } else {
+        // Crear nuevo producto
+        await db.insert(products).values({
+          codigo: product.codigo,
+          descripcion: product.descripcion,
+          dn: product.dn,
+          categoria: product.categoria,
+          subcategoria: product.subcategoria,
+          precioLista: product.precio_lista,
+          unidad: product.unidad || 'pieza',
+          isActive: true,
+          customData: {
+            od_mm: product.od_mm,
+            id_mm: product.id_mm,
+            length_m: product.length_m,
+            max_pressure_psi: product.max_pressure_psi,
+          },
+        });
+        created++;
+        console.log(`[SEED] Creado: ${product.codigo}`);
+      }
+    } catch (error) {
+      console.error(`[SEED] Error con producto ${product.codigo}:`, error);
+    }
+  }
+
+  console.log(`[SEED] Completado: ${created} creados, ${updated} actualizados, ${skipped} sin cambios`);
+  return { created, updated, skipped };
+}
+
+// ⚠️ NO incluir código de auto-ejecución aquí
+// Este módulo debe ser importado y llamado desde el seed principal
+```
+
+---
+
+## TAREA 2: INTEGRAR EN SEED PRINCIPAL
+
+Modificar `server/seed.ts` o crear si no existe:
+
+```typescript
+// server/seed.ts
+
+import { seedProducts } from './scripts/seed-products';
+import { ensureSuperAdmin } from './scripts/seed-users';
+
+/**
+ * Seed principal que se ejecuta al iniciar el servidor
+ * ⚠️ CRÍTICO: Este es el único punto de entrada para seeds
+ */
+export async function runAllSeeds(): Promise<void> {
+  console.log('════════════════════════════════════════════════');
+  console.log('[SEED] Ejecutando seeds de producción...');
+  console.log('════════════════════════════════════════════════');
+
+  try {
+    // 1. Asegurar que existe el superadmin
+    console.log('\n[SEED] 1/2 - Verificando superadmin...');
+    await ensureSuperAdmin();
+
+    // 2. Cargar productos
+    console.log('\n[SEED] 2/2 - Verificando productos...');
+    const productResult = await seedProducts();
+
+    console.log('\n════════════════════════════════════════════════');
+    console.log('[SEED] ✅ Seeds completados exitosamente');
+    console.log(`       - Productos: ${productResult.created} nuevos, ${productResult.updated} actualizados`);
+    console.log('════════════════════════════════════════════════\n');
+
+  } catch (error) {
+    console.error('[SEED] ❌ Error ejecutando seeds:', error);
+    // NO lanzar error - el servidor debe iniciar aunque el seed falle
+  }
+}
+```
+
+---
+
+## TAREA 3: LLAMAR SEED AL INICIAR SERVIDOR
+
+En `server/index.ts` o archivo principal:
+
+```typescript
+import { runAllSeeds } from './seed';
+
+async function startServer() {
+  try {
+    // ... inicializar express, middleware, etc.
+
+    // ⚠️ CRÍTICO: Ejecutar seeds DESPUÉS de conectar a BD
+    // pero ANTES de empezar a escuchar requests
+    await runAllSeeds();
+
+    // Iniciar servidor
+    app.listen(PORT, () => {
+      console.log(`Servidor iniciado en puerto ${PORT}`);
+    });
+
+  } catch (error) {
+    console.error('Error iniciando servidor:', error);
+    process.exit(1);
+  }
+}
+
+startServer();
+```
+
+---
+
+## TAREA 4: ACTUALIZAR SCHEMA SI ES NECESARIO
+
+Verificar que el schema de `products` tenga todos los campos:
+
+```typescript
+// shared/schema.ts
+
+export const products = pgTable("products", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  codigo: varchar("codigo", { length: 50 }).notNull().unique(),
+  descripcion: text("descripcion").notNull(),
+  dn: integer("dn"),
+  categoria: varchar("categoria", { length: 50 }),
+  subcategoria: varchar("subcategoria", { length: 50 }),
+  precioLista: decimal("precio_lista", { precision: 10, scale: 2 }).notNull(),
+  unidad: varchar("unidad", { length: 20 }).default("pieza"),
+  isActive: boolean("is_active").default(true),
+  customData: jsonb("custom_data").default({}),
+  categoryId: uuid("category_id").references(() => productCategories.id),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+  updatedBy: uuid("updated_by").references(() => distributors.id),
+});
+```
+
+---
+
+## TAREA 5: VERIFICACIÓN POST-DEPLOY
+
+Después de republicar, verificar:
+
+### 5.1 En la consola de Replit (logs del servidor):
+```
+════════════════════════════════════════════════
+[SEED] Ejecutando seeds de producción...
+════════════════════════════════════════════════
+[SEED] 1/2 - Verificando superadmin...
+[SEED] Superadmin verificado: jmq73@icloud.com
+[SEED] 2/2 - Verificando productos...
+[SEED] Creado: AP-T20-580
+[SEED] Creado: AP-T25-580
+...
+[SEED] ✅ Seeds completados exitosamente
+       - Productos: 65 nuevos, 0 actualizados
+════════════════════════════════════════════════
+```
+
+### 5.2 Verificar en la app:
+1. Ir a https://airpipe.replit.app/productos
+2. Debe mostrar "Mostrando X de 65 productos" (o similar)
+3. Los productos deben aparecer con precios
+
+### 5.3 Probar Pre-Cotización:
+1. Ir a Asistente de Campo > Pre-Cotización
+2. Seleccionar DN50, 150m, 8 codos, 4 tees
+3. Debe generar lista de materiales con precios
+
+---
+
+## VERIFICACIÓN FINAL
+
+```bash
+# Verificar en producción via API
+curl https://airpipe.replit.app/api/products | jq '.products | length'
+# Debe retornar: 65 (o el número de productos)
+
+# Verificar un producto específico
+curl "https://airpipe.replit.app/api/products?search=DN50" | jq '.products[0]'
+```
+
+---
+
+## CHECKLIST DE ROBUSTEZ
+
+```
+[ ] Seeds NO tienen código de auto-ejecución (require.main)
+[ ] Seeds se llaman desde un único punto (server startup)
+[ ] Cada seed verifica si los datos ya existen (idempotente)
+[ ] Errores en seeds NO detienen el servidor
+[ ] Logs claros de lo que se crea/actualiza
+[ ] API keys usan fallback (AI_INTEGRATIONS_* || OPENAI_*)
+[ ] Embeddings usan URL directa de OpenAI
+[ ] Republicar y verificar logs de producción
+```
+
+---
+
+## PRÓXIMOS PASOS DESPUÉS DE ESTA FASE
+
+Una vez que el catálogo esté cargado, continuar con:
+
+1. **Fase 4: Enterprise** (PWA, Offline, Analytics) - Ya documentado en PROMPT_REPLIT_FASE4_ENTERPRISE.md
+2. **Gestión de Categorías** - Ya documentado en PROMPT_REPLIT_GESTION_CATEGORIAS_PRODUCTOS.md

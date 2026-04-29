@@ -1,0 +1,233 @@
+PROBLEMA CRÍTICO: La sección de Calendario tiene múltiples fallos:
+1. Error "No se pudo guardar el evento" al crear eventos
+2. La sincronización con Google Calendar no funciona
+3. La sincronización con iCalendar no funciona
+
+REQUIERO UNA REVISIÓN COMPLETA Y CORRECCIÓN DE TODA LA LÓGICA DEL CALENDARIO:
+
+=== PARTE 1: SCHEMA DE BASE DE DATOS ===
+
+Verifica que shared/schema.ts tenga una tabla de eventos completa:
+```typescript
+export const calendarEvents = pgTable("calendar_events", {
+  id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
+  title: varchar("title", { length: 255 }).notNull(),
+  description: text("description"),
+  location: varchar("location", { length: 255 }),
+  
+  // Fechas y horas
+  startDate: timestamp("start_date").notNull(),
+  endDate: timestamp("end_date").notNull(),
+  allDay: boolean("all_day").default(false),
+  
+  // Contexto y categorización
+  context: varchar("context", { length: 50 }).default("personal"), // negocio, personal, familia
+  color: varchar("color", { length: 20 }),
+  
+  // Recurrencia
+  isRecurring: boolean("is_recurring").default(false),
+  recurrenceRule: varchar("recurrence_rule", { length: 255 }), // RRULE format
+  recurrenceEndDate: timestamp("recurrence_end_date"),
+  parentEventId: uuid("parent_event_id"), // Para eventos recurrentes
+  
+  // Sincronización externa
+  googleEventId: varchar("google_event_id", { length: 255 }),
+  icalUid: varchar("ical_uid", { length: 255 }),
+  externalSource: varchar("external_source", { length: 50 }), // 'google', 'ical', 'local'
+  lastSyncedAt: timestamp("last_synced_at"),
+  
+  // Recordatorios
+  reminders: jsonb("reminders").default([]), // [{type: 'email', minutes: 30}, {type: 'push', minutes: 10}]
+  
+  // Usuario y metadata
+  userId: uuid("user_id").notNull().references(() => users.id),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+});
+```
+
+=== PARTE 2: ENDPOINTS API (server/routes.ts) ===
+
+Implementa o corrige estos endpoints:
+
+1. GET /api/calendar/events - Listar eventos con filtros
+2. POST /api/calendar/events - Crear evento
+3. PUT /api/calendar/events/:id - Actualizar evento
+4. DELETE /api/calendar/events/:id - Eliminar evento
+5. GET /api/calendar/sync/google - Iniciar OAuth con Google
+6. GET /api/calendar/sync/google/callback - Callback de Google OAuth
+7. POST /api/calendar/sync/google/pull - Importar eventos de Google
+8. POST /api/calendar/sync/google/push - Exportar eventos a Google
+9. POST /api/calendar/import/ical - Importar archivo .ics
+10. GET /api/calendar/export/ical - Exportar calendario como .ics
+
+Ejemplo de implementación robusta para crear evento:
+```typescript
+app.post("/api/calendar/events", authMiddleware, async (req: AuthenticatedRequest, res) => {
+  try {
+    const { 
+      title, description, location,
+      startDate, endDate, allDay,
+      context, color,
+      isRecurring, recurrenceRule, recurrenceEndDate,
+      reminders 
+    } = req.body;
+
+    // Validaciones
+    if (!title || !startDate || !endDate) {
+      return res.status(400).json({ error: "Título, fecha inicio y fecha fin son requeridos" });
+    }
+
+    const start = new Date(startDate);
+    const end = new Date(endDate);
+    
+    if (isNaN(start.getTime()) || isNaN(end.getTime())) {
+      return res.status(400).json({ error: "Formato de fecha inválido" });
+    }
+
+    if (end < start) {
+      return res.status(400).json({ error: "La fecha fin debe ser posterior a la fecha inicio" });
+    }
+
+    const [event] = await db.insert(calendarEvents).values({
+      title,
+      description: description || null,
+      location: location || null,
+      startDate: start,
+      endDate: end,
+      allDay: allDay || false,
+      context: context || "personal",
+      color: color || null,
+      isRecurring: isRecurring || false,
+      recurrenceRule: recurrenceRule || null,
+      recurrenceEndDate: recurrenceEndDate ? new Date(recurrenceEndDate) : null,
+      reminders: reminders || [],
+      userId: req.user!.id,
+      externalSource: "local",
+    }).returning();
+
+    console.log("[CALENDAR] Evento creado:", event.id);
+    res.status(201).json(event);
+  } catch (error) {
+    console.error("[CALENDAR] Error creando evento:", error);
+    res.status(500).json({ error: "Error al guardar el evento" });
+  }
+});
+```
+
+=== PARTE 3: INTEGRACIÓN GOOGLE CALENDAR ===
+
+Crea un servicio en server/services/googleCalendar.ts:
+```typescript
+import { google } from 'googleapis';
+
+const oauth2Client = new google.auth.OAuth2(
+  process.env.GOOGLE_CLIENT_ID,
+  process.env.GOOGLE_CLIENT_SECRET,
+  process.env.GOOGLE_REDIRECT_URI
+);
+
+export async function getAuthUrl(userId: string): Promise<string> {
+  const scopes = ['https://www.googleapis.com/auth/calendar'];
+  return oauth2Client.generateAuthUrl({
+    access_type: 'offline',
+    scope: scopes,
+    state: userId,
+  });
+}
+
+export async function handleCallback(code: string) {
+  const { tokens } = await oauth2Client.getToken(code);
+  return tokens;
+}
+
+export async function syncFromGoogle(accessToken: string, refreshToken: string) {
+  oauth2Client.setCredentials({ access_token: accessToken, refresh_token: refreshToken });
+  const calendar = google.calendar({ version: 'v3', auth: oauth2Client });
+  
+  const response = await calendar.events.list({
+    calendarId: 'primary',
+    timeMin: new Date().toISOString(),
+    maxResults: 100,
+    singleEvents: true,
+    orderBy: 'startTime',
+  });
+  
+  return response.data.items;
+}
+
+export async function pushToGoogle(accessToken: string, refreshToken: string, event: any) {
+  oauth2Client.setCredentials({ access_token: accessToken, refresh_token: refreshToken });
+  const calendar = google.calendar({ version: 'v3', auth: oauth2Client });
+  
+  const googleEvent = {
+    summary: event.title,
+    description: event.description,
+    location: event.location,
+    start: {
+      dateTime: event.startDate,
+      timeZone: 'America/Mexico_City',
+    },
+    end: {
+      dateTime: event.endDate,
+      timeZone: 'America/Mexico_City',
+    },
+  };
+  
+  const response = await calendar.events.insert({
+    calendarId: 'primary',
+    requestBody: googleEvent,
+  });
+  
+  return response.data;
+}
+```
+
+=== PARTE 4: IMPORTAR/EXPORTAR iCALENDAR ===
+
+Crea server/services/icalendar.ts:
+```typescript
+import ical from 'ical-generator';
+import { parseICS } from 'ical';
+
+export function exportToICS(events: any[]): string {
+  const calendar = ical({ name: 'FamilyOS Calendar' });
+  
+  events.forEach(event => {
+    calendar.createEvent({
+      start: new Date(event.startDate),
+      end: new Date(event.endDate),
+      summary: event.title,
+      description: event.description,
+      location: event.location,
+      allDay: event.allDay,
+    });
+  });
+  
+  return calendar.toString();
+}
+
+export function parseICSFile(icsContent: string): any[] {
+  const parsed = parseICS(icsContent);
+  const events = [];
+  
+  for (const key in parsed) {
+    if (parsed[key].type === 'VEVENT') {
+      events.push({
+        title: parsed[key].summary,
+        description: parsed[key].description,
+        location: parsed[key].location,
+        startDate: parsed[key].start,
+        endDate: parsed[key].end,
+        icalUid: parsed[key].uid,
+      });
+    }
+  }
+  
+  return events;
+}
+```
+
+=== PARTE 5: VARIABLES DE ENTORNO ===
+
+Asegúrate de que .env.example incluya:

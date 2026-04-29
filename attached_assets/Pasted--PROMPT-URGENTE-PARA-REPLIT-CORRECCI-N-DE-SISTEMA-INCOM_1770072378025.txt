@@ -1,0 +1,997 @@
+# 🚨 PROMPT URGENTE PARA REPLIT - CORRECCIÓN DE SISTEMA INCOMPLETO
+
+## ESTADO ACTUAL DEL PROBLEMA
+
+El sistema desplegado está **incompleto**. El testing reveló:
+
+```
+❌ Productos: 0 de 65 (seed NO ejecutado)
+❌ /api/categories: 404 (rutas NO existen)
+❌ /api/chat: 404 (NO implementado)
+❌ /api/rag/search: 404 (NO implementado)
+❌ /api/pre-quote/calculate: 404 (NO implementado)
+❌ Menú "Gestión Categorías": NO existe
+
+✅ Login: Funciona
+✅ Dashboard: Funciona
+✅ Calculadora Sizing: Funciona (frontend)
+```
+
+---
+
+## 🔴 REGLAS OBLIGATORIAS DE ROBUSTEZ
+
+**LEER ANTES DE CODIFICAR** - Estos errores ya ocurrieron antes:
+
+```typescript
+// ═══════════════════════════════════════════════════════════════
+// REGLA 1: API Keys con fallback
+// ═══════════════════════════════════════════════════════════════
+const OPENAI_API_KEY = process.env.AI_INTEGRATIONS_OPENAI_API_KEY
+  || process.env.OPENAI_API_KEY;
+
+// ═══════════════════════════════════════════════════════════════
+// REGLA 2: OpenAI URL directa (proxy de Replit NO soporta embeddings)
+// ═══════════════════════════════════════════════════════════════
+const openai = new OpenAI({
+  apiKey: OPENAI_API_KEY,
+  baseURL: "https://api.openai.com/v1"  // ⚠️ OBLIGATORIO
+});
+
+// ═══════════════════════════════════════════════════════════════
+// REGLA 3: Seeds NUNCA con auto-ejecución
+// ═══════════════════════════════════════════════════════════════
+// ❌ PROHIBIDO:
+if (require.main === module) { seed(); }
+
+// ✅ CORRECTO: Llamar desde server startup
+await runAllSeeds();
+
+// ═══════════════════════════════════════════════════════════════
+// REGLA 4: Seeds idempotentes (verificar antes de crear)
+// ═══════════════════════════════════════════════════════════════
+const existing = await db.query('SELECT 1 FROM products WHERE codigo = $1', [codigo]);
+if (existing.rows.length === 0) {
+  await db.query('INSERT INTO products...');
+}
+
+// ═══════════════════════════════════════════════════════════════
+// REGLA 5: Errores en seeds NO detienen el servidor
+// ═══════════════════════════════════════════════════════════════
+try {
+  await seedProducts();
+} catch (error) {
+  console.error('[SEED] Error (no fatal):', error.message);
+  // Servidor DEBE continuar
+}
+```
+
+---
+
+## TAREA 1: MIGRACIÓN DE BASE DE DATOS
+
+Ejecutar este SQL **antes de cualquier código**:
+
+```sql
+-- ═══════════════════════════════════════════════════════════════
+-- 1. TABLA DE CATEGORÍAS
+-- ═══════════════════════════════════════════════════════════════
+CREATE TABLE IF NOT EXISTS product_categories (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  name VARCHAR(100) NOT NULL UNIQUE,
+  slug VARCHAR(100) NOT NULL UNIQUE,
+  description TEXT,
+  icon VARCHAR(50),
+  custom_fields JSONB DEFAULT '[]',
+  is_active BOOLEAN DEFAULT true,
+  sort_order INTEGER DEFAULT 0,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Insertar categoría AIRpipe
+INSERT INTO product_categories (name, slug, description, icon, custom_fields, sort_order)
+VALUES (
+  'Tubería AIRpipe',
+  'airpipe',
+  'Sistema de tubería de aluminio para aire comprimido',
+  'pipe',
+  '[
+    {"name": "dn", "label": "Diámetro Nominal", "type": "number", "required": true},
+    {"name": "od_mm", "label": "Diámetro Exterior (mm)", "type": "number"},
+    {"name": "id_mm", "label": "Diámetro Interior (mm)", "type": "number"},
+    {"name": "max_pressure_psi", "label": "Presión Máxima (PSI)", "type": "number"},
+    {"name": "length_m", "label": "Longitud (m)", "type": "number"}
+  ]'::jsonb,
+  1
+) ON CONFLICT (slug) DO NOTHING;
+
+-- ═══════════════════════════════════════════════════════════════
+-- 2. MODIFICAR TABLA PRODUCTS
+-- ═══════════════════════════════════════════════════════════════
+ALTER TABLE products ADD COLUMN IF NOT EXISTS category_id UUID REFERENCES product_categories(id);
+ALTER TABLE products ADD COLUMN IF NOT EXISTS dn INTEGER;
+ALTER TABLE products ADD COLUMN IF NOT EXISTS subcategoria VARCHAR(50);
+ALTER TABLE products ADD COLUMN IF NOT EXISTS custom_data JSONB DEFAULT '{}';
+
+CREATE INDEX IF NOT EXISTS idx_products_category ON products(category_id);
+CREATE INDEX IF NOT EXISTS idx_products_dn ON products(dn);
+CREATE INDEX IF NOT EXISTS idx_products_codigo ON products(codigo);
+
+-- ═══════════════════════════════════════════════════════════════
+-- 3. TABLA DE VISIBILIDAD
+-- ═══════════════════════════════════════════════════════════════
+CREATE TABLE IF NOT EXISTS category_visibility (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  category_id UUID NOT NULL REFERENCES product_categories(id) ON DELETE CASCADE,
+  user_id UUID NOT NULL REFERENCES distributors(id) ON DELETE CASCADE,
+  is_visible BOOLEAN DEFAULT true,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE(category_id, user_id)
+);
+
+-- ═══════════════════════════════════════════════════════════════
+-- 4. TABLA DE AUDITORÍA
+-- ═══════════════════════════════════════════════════════════════
+CREATE TABLE IF NOT EXISTS product_audit_log (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  entity_type VARCHAR(50) NOT NULL,
+  entity_id UUID NOT NULL,
+  action VARCHAR(20) NOT NULL,
+  changes JSONB,
+  user_id UUID,
+  user_email VARCHAR(255),
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- ═══════════════════════════════════════════════════════════════
+-- 5. TABLA DE DOCUMENTOS RAG
+-- ═══════════════════════════════════════════════════════════════
+CREATE TABLE IF NOT EXISTS rag_documents (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  title VARCHAR(255) NOT NULL,
+  content TEXT NOT NULL,
+  source VARCHAR(100),
+  category VARCHAR(50),
+  embedding vector(1536),
+  metadata JSONB DEFAULT '{}',
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_rag_category ON rag_documents(category);
+
+-- ═══════════════════════════════════════════════════════════════
+-- 6. TABLA DE CONVERSACIONES CHAT
+-- ═══════════════════════════════════════════════════════════════
+CREATE TABLE IF NOT EXISTS chat_conversations (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID REFERENCES distributors(id),
+  title VARCHAR(255),
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  conversation_id UUID REFERENCES chat_conversations(id) ON DELETE CASCADE,
+  role VARCHAR(20) NOT NULL,
+  content TEXT NOT NULL,
+  sources JSONB,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+```
+
+---
+
+## TAREA 2: SEED DE 65 PRODUCTOS AIRPIPE
+
+Crear `server/seeds/products.ts`:
+
+```typescript
+// server/seeds/products.ts
+import { db } from '../db';
+
+const AIRPIPE_PRODUCTS = [
+  // TUBERÍA RECTA (9)
+  { codigo: 'AP-T20-580', descripcion: 'Tubería AIRpipe DN20 (3/4") - Tramo 5.8m', dn: 20, subcategoria: 'tuberia', precio_lista: 45.00 },
+  { codigo: 'AP-T25-580', descripcion: 'Tubería AIRpipe DN25 (1") - Tramo 5.8m', dn: 25, subcategoria: 'tuberia', precio_lista: 58.00 },
+  { codigo: 'AP-T40-580', descripcion: 'Tubería AIRpipe DN40 (1-1/2") - Tramo 5.8m', dn: 40, subcategoria: 'tuberia', precio_lista: 85.00 },
+  { codigo: 'AP-T50-580', descripcion: 'Tubería AIRpipe DN50 (2") - Tramo 5.8m', dn: 50, subcategoria: 'tuberia', precio_lista: 110.00 },
+  { codigo: 'AP-T63-580', descripcion: 'Tubería AIRpipe DN63 (2-1/2") - Tramo 5.8m', dn: 63, subcategoria: 'tuberia', precio_lista: 145.00 },
+  { codigo: 'AP-T80-580', descripcion: 'Tubería AIRpipe DN80 (3") - Tramo 5.8m', dn: 80, subcategoria: 'tuberia', precio_lista: 195.00 },
+  { codigo: 'AP-T100-580', descripcion: 'Tubería AIRpipe DN100 (4") - Tramo 5.8m', dn: 100, subcategoria: 'tuberia', precio_lista: 280.00 },
+  { codigo: 'AP-T150-580', descripcion: 'Tubería AIRpipe DN150 (6") - Tramo 5.8m', dn: 150, subcategoria: 'tuberia', precio_lista: 450.00 },
+  { codigo: 'AP-T200-580', descripcion: 'Tubería AIRpipe DN200 (8") - Tramo 5.8m', dn: 200, subcategoria: 'tuberia', precio_lista: 650.00 },
+
+  // CODOS 90° (7)
+  { codigo: 'AP-C90-20', descripcion: 'Codo 90° AIRpipe DN20', dn: 20, subcategoria: 'codo_90', precio_lista: 12.00 },
+  { codigo: 'AP-C90-25', descripcion: 'Codo 90° AIRpipe DN25', dn: 25, subcategoria: 'codo_90', precio_lista: 15.00 },
+  { codigo: 'AP-C90-40', descripcion: 'Codo 90° AIRpipe DN40', dn: 40, subcategoria: 'codo_90', precio_lista: 22.00 },
+  { codigo: 'AP-C90-50', descripcion: 'Codo 90° AIRpipe DN50', dn: 50, subcategoria: 'codo_90', precio_lista: 28.00 },
+  { codigo: 'AP-C90-63', descripcion: 'Codo 90° AIRpipe DN63', dn: 63, subcategoria: 'codo_90', precio_lista: 38.00 },
+  { codigo: 'AP-C90-80', descripcion: 'Codo 90° AIRpipe DN80', dn: 80, subcategoria: 'codo_90', precio_lista: 52.00 },
+  { codigo: 'AP-C90-100', descripcion: 'Codo 90° AIRpipe DN100', dn: 100, subcategoria: 'codo_90', precio_lista: 75.00 },
+
+  // CODOS 45° (7)
+  { codigo: 'AP-C45-20', descripcion: 'Codo 45° AIRpipe DN20', dn: 20, subcategoria: 'codo_45', precio_lista: 10.00 },
+  { codigo: 'AP-C45-25', descripcion: 'Codo 45° AIRpipe DN25', dn: 25, subcategoria: 'codo_45', precio_lista: 13.00 },
+  { codigo: 'AP-C45-40', descripcion: 'Codo 45° AIRpipe DN40', dn: 40, subcategoria: 'codo_45', precio_lista: 18.00 },
+  { codigo: 'AP-C45-50', descripcion: 'Codo 45° AIRpipe DN50', dn: 50, subcategoria: 'codo_45', precio_lista: 24.00 },
+  { codigo: 'AP-C45-63', descripcion: 'Codo 45° AIRpipe DN63', dn: 63, subcategoria: 'codo_45', precio_lista: 32.00 },
+  { codigo: 'AP-C45-80', descripcion: 'Codo 45° AIRpipe DN80', dn: 80, subcategoria: 'codo_45', precio_lista: 45.00 },
+  { codigo: 'AP-C45-100', descripcion: 'Codo 45° AIRpipe DN100', dn: 100, subcategoria: 'codo_45', precio_lista: 65.00 },
+
+  // TEES (7)
+  { codigo: 'AP-TEE-20', descripcion: 'Tee AIRpipe DN20', dn: 20, subcategoria: 'tee', precio_lista: 18.00 },
+  { codigo: 'AP-TEE-25', descripcion: 'Tee AIRpipe DN25', dn: 25, subcategoria: 'tee', precio_lista: 22.00 },
+  { codigo: 'AP-TEE-40', descripcion: 'Tee AIRpipe DN40', dn: 40, subcategoria: 'tee', precio_lista: 32.00 },
+  { codigo: 'AP-TEE-50', descripcion: 'Tee AIRpipe DN50', dn: 50, subcategoria: 'tee', precio_lista: 42.00 },
+  { codigo: 'AP-TEE-63', descripcion: 'Tee AIRpipe DN63', dn: 63, subcategoria: 'tee', precio_lista: 55.00 },
+  { codigo: 'AP-TEE-80', descripcion: 'Tee AIRpipe DN80', dn: 80, subcategoria: 'tee', precio_lista: 75.00 },
+  { codigo: 'AP-TEE-100', descripcion: 'Tee AIRpipe DN100', dn: 100, subcategoria: 'tee', precio_lista: 105.00 },
+
+  // COPLES (7)
+  { codigo: 'AP-COP-20', descripcion: 'Cople Unión AIRpipe DN20', dn: 20, subcategoria: 'cople', precio_lista: 8.00 },
+  { codigo: 'AP-COP-25', descripcion: 'Cople Unión AIRpipe DN25', dn: 25, subcategoria: 'cople', precio_lista: 10.00 },
+  { codigo: 'AP-COP-40', descripcion: 'Cople Unión AIRpipe DN40', dn: 40, subcategoria: 'cople', precio_lista: 14.00 },
+  { codigo: 'AP-COP-50', descripcion: 'Cople Unión AIRpipe DN50', dn: 50, subcategoria: 'cople', precio_lista: 18.00 },
+  { codigo: 'AP-COP-63', descripcion: 'Cople Unión AIRpipe DN63', dn: 63, subcategoria: 'cople', precio_lista: 24.00 },
+  { codigo: 'AP-COP-80', descripcion: 'Cople Unión AIRpipe DN80', dn: 80, subcategoria: 'cople', precio_lista: 32.00 },
+  { codigo: 'AP-COP-100', descripcion: 'Cople Unión AIRpipe DN100', dn: 100, subcategoria: 'cople', precio_lista: 45.00 },
+
+  // REDUCCIONES (6)
+  { codigo: 'AP-RED-25-20', descripcion: 'Reducción AIRpipe DN25 a DN20', dn: 25, subcategoria: 'reduccion', precio_lista: 15.00 },
+  { codigo: 'AP-RED-40-25', descripcion: 'Reducción AIRpipe DN40 a DN25', dn: 40, subcategoria: 'reduccion', precio_lista: 18.00 },
+  { codigo: 'AP-RED-50-40', descripcion: 'Reducción AIRpipe DN50 a DN40', dn: 50, subcategoria: 'reduccion', precio_lista: 22.00 },
+  { codigo: 'AP-RED-63-50', descripcion: 'Reducción AIRpipe DN63 a DN50', dn: 63, subcategoria: 'reduccion', precio_lista: 28.00 },
+  { codigo: 'AP-RED-80-63', descripcion: 'Reducción AIRpipe DN80 a DN63', dn: 80, subcategoria: 'reduccion', precio_lista: 35.00 },
+  { codigo: 'AP-RED-100-80', descripcion: 'Reducción AIRpipe DN100 a DN80', dn: 100, subcategoria: 'reduccion', precio_lista: 48.00 },
+
+  // QUICK DROPS (4)
+  { codigo: 'AP-QD-20', descripcion: 'Quick Drop AIRpipe DN20', dn: 20, subcategoria: 'quick_drop', precio_lista: 45.00 },
+  { codigo: 'AP-QD-25', descripcion: 'Quick Drop AIRpipe DN25', dn: 25, subcategoria: 'quick_drop', precio_lista: 52.00 },
+  { codigo: 'AP-QD-40', descripcion: 'Quick Drop AIRpipe DN40', dn: 40, subcategoria: 'quick_drop', precio_lista: 68.00 },
+  { codigo: 'AP-QD-50', descripcion: 'Quick Drop AIRpipe DN50', dn: 50, subcategoria: 'quick_drop', precio_lista: 85.00 },
+
+  // BRIDAS (4)
+  { codigo: 'AP-BRI-20', descripcion: 'Brida AIRpipe DN20', dn: 20, subcategoria: 'brida', precio_lista: 25.00 },
+  { codigo: 'AP-BRI-25', descripcion: 'Brida AIRpipe DN25', dn: 25, subcategoria: 'brida', precio_lista: 28.00 },
+  { codigo: 'AP-BRI-40', descripcion: 'Brida AIRpipe DN40', dn: 40, subcategoria: 'brida', precio_lista: 35.00 },
+  { codigo: 'AP-BRI-50', descripcion: 'Brida AIRpipe DN50', dn: 50, subcategoria: 'brida', precio_lista: 42.00 },
+
+  // SOPORTES (7)
+  { codigo: 'AP-SOP-20', descripcion: 'Soporte AIRpipe DN20', dn: 20, subcategoria: 'soporte', precio_lista: 8.00 },
+  { codigo: 'AP-SOP-25', descripcion: 'Soporte AIRpipe DN25', dn: 25, subcategoria: 'soporte', precio_lista: 9.00 },
+  { codigo: 'AP-SOP-40', descripcion: 'Soporte AIRpipe DN40', dn: 40, subcategoria: 'soporte', precio_lista: 12.00 },
+  { codigo: 'AP-SOP-50', descripcion: 'Soporte AIRpipe DN50', dn: 50, subcategoria: 'soporte', precio_lista: 15.00 },
+  { codigo: 'AP-SOP-63', descripcion: 'Soporte AIRpipe DN63', dn: 63, subcategoria: 'soporte', precio_lista: 18.00 },
+  { codigo: 'AP-SOP-80', descripcion: 'Soporte AIRpipe DN80', dn: 80, subcategoria: 'soporte', precio_lista: 22.00 },
+  { codigo: 'AP-SOP-100', descripcion: 'Soporte AIRpipe DN100', dn: 100, subcategoria: 'soporte', precio_lista: 28.00 },
+
+  // VÁLVULAS (7)
+  { codigo: 'AP-VB-20', descripcion: 'Válvula Bola AIRpipe DN20', dn: 20, subcategoria: 'valvula', precio_lista: 45.00 },
+  { codigo: 'AP-VB-25', descripcion: 'Válvula Bola AIRpipe DN25', dn: 25, subcategoria: 'valvula', precio_lista: 55.00 },
+  { codigo: 'AP-VB-40', descripcion: 'Válvula Bola AIRpipe DN40', dn: 40, subcategoria: 'valvula', precio_lista: 75.00 },
+  { codigo: 'AP-VB-50', descripcion: 'Válvula Bola AIRpipe DN50', dn: 50, subcategoria: 'valvula', precio_lista: 95.00 },
+  { codigo: 'AP-VB-63', descripcion: 'Válvula Bola AIRpipe DN63', dn: 63, subcategoria: 'valvula', precio_lista: 125.00 },
+  { codigo: 'AP-VB-80', descripcion: 'Válvula Bola AIRpipe DN80', dn: 80, subcategoria: 'valvula', precio_lista: 165.00 },
+  { codigo: 'AP-VB-100', descripcion: 'Válvula Bola AIRpipe DN100', dn: 100, subcategoria: 'valvula', precio_lista: 225.00 },
+];
+
+export async function seedProducts(): Promise<{ created: number; skipped: number }> {
+  console.log('[SEED] Iniciando carga de productos AIRpipe...');
+
+  let created = 0;
+  let skipped = 0;
+
+  // Obtener category_id de AIRpipe
+  const catResult = await db.query(
+    "SELECT id FROM product_categories WHERE slug = 'airpipe'"
+  );
+  const categoryId = catResult.rows[0]?.id;
+
+  for (const product of AIRPIPE_PRODUCTS) {
+    try {
+      // Verificar si existe (IDEMPOTENTE)
+      const existing = await db.query(
+        'SELECT 1 FROM products WHERE codigo = $1',
+        [product.codigo]
+      );
+
+      if (existing.rows.length === 0) {
+        await db.query(`
+          INSERT INTO products (codigo, descripcion, dn, subcategoria, precio_lista, category_id, is_active)
+          VALUES ($1, $2, $3, $4, $5, $6, true)
+        `, [
+          product.codigo,
+          product.descripcion,
+          product.dn,
+          product.subcategoria,
+          product.precio_lista,
+          categoryId
+        ]);
+        created++;
+        console.log(`[SEED] ✓ Creado: ${product.codigo}`);
+      } else {
+        skipped++;
+      }
+    } catch (error: any) {
+      console.error(`[SEED] Error en ${product.codigo}:`, error.message);
+    }
+  }
+
+  console.log(`[SEED] ✅ Productos: ${created} creados, ${skipped} existentes`);
+  return { created, skipped };
+}
+```
+
+---
+
+## TAREA 3: API DE CATEGORÍAS
+
+Crear `server/routes/categories.ts`:
+
+```typescript
+// server/routes/categories.ts
+import express from 'express';
+import { db } from '../db';
+
+const router = express.Router();
+
+// GET /api/categories - Todas las categorías
+router.get('/', async (req: any, res) => {
+  try {
+    const result = await db.query(`
+      SELECT c.*,
+        (SELECT COUNT(*) FROM products WHERE category_id = c.id) as product_count
+      FROM product_categories c
+      WHERE c.is_active = true
+      ORDER BY c.sort_order, c.name
+    `);
+    res.json({ success: true, categories: result.rows });
+  } catch (error: any) {
+    console.error('[CATEGORIES] Error:', error);
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// GET /api/categories/all - Todas (admin)
+router.get('/all', async (req: any, res) => {
+  try {
+    const result = await db.query(`
+      SELECT c.*,
+        (SELECT COUNT(*) FROM products WHERE category_id = c.id) as product_count
+      FROM product_categories c
+      ORDER BY c.sort_order, c.name
+    `);
+    res.json({ success: true, categories: result.rows });
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// GET /api/categories/:id
+router.get('/:id', async (req, res) => {
+  try {
+    const result = await db.query(
+      'SELECT * FROM product_categories WHERE id = $1',
+      [req.params.id]
+    );
+    if (result.rows.length === 0) {
+      return res.status(404).json({ success: false, error: 'No encontrada' });
+    }
+    res.json({ success: true, category: result.rows[0] });
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// POST /api/categories - Crear
+router.post('/', async (req: any, res) => {
+  try {
+    const { name, description, icon, customFields } = req.body;
+    if (!name) {
+      return res.status(400).json({ success: false, error: 'Nombre requerido' });
+    }
+
+    const slug = name.toLowerCase()
+      .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+
+    const result = await db.query(`
+      INSERT INTO product_categories (name, slug, description, icon, custom_fields)
+      VALUES ($1, $2, $3, $4, $5)
+      RETURNING *
+    `, [name, slug, description, icon, JSON.stringify(customFields || [])]);
+
+    res.json({ success: true, category: result.rows[0] });
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+export default router;
+```
+
+---
+
+## TAREA 4: API DE CHAT CON RAG
+
+Crear `server/routes/chat.ts`:
+
+```typescript
+// server/routes/chat.ts
+import express from 'express';
+import OpenAI from 'openai';
+import { db } from '../db';
+
+const router = express.Router();
+
+// ⚠️ OBLIGATORIO: URL directa de OpenAI
+const openai = new OpenAI({
+  apiKey: process.env.AI_INTEGRATIONS_OPENAI_API_KEY || process.env.OPENAI_API_KEY,
+  baseURL: "https://api.openai.com/v1"
+});
+
+// POST /api/chat
+router.post('/', async (req: any, res) => {
+  try {
+    const { message, conversationId } = req.body;
+
+    if (!message) {
+      return res.status(400).json({ success: false, error: 'Mensaje requerido' });
+    }
+
+    // Buscar productos relevantes
+    const searchResult = await db.query(`
+      SELECT codigo, descripcion, dn, subcategoria, precio_lista
+      FROM products
+      WHERE descripcion ILIKE $1 OR codigo ILIKE $1
+      LIMIT 5
+    `, [`%${message}%`]);
+
+    const context = searchResult.rows.length > 0
+      ? `Productos encontrados:\n${searchResult.rows.map(p =>
+          `- ${p.codigo}: ${p.descripcion} (DN${p.dn}) - $${p.precio_lista}`
+        ).join('\n')}`
+      : '';
+
+    // Llamar a OpenAI
+    const completion = await openai.chat.completions.create({
+      model: 'gpt-4o-mini',
+      messages: [
+        {
+          role: 'system',
+          content: `Eres un asistente experto en sistemas de tubería AIRpipe para aire comprimido.
+                    Ayudas con dimensionamiento, especificaciones técnicas y selección de productos.
+                    ${context ? `\n\nContexto de productos:\n${context}` : ''}`
+        },
+        { role: 'user', content: message }
+      ],
+      max_tokens: 1000,
+      temperature: 0.7
+    });
+
+    const response = completion.choices[0]?.message?.content || 'Sin respuesta';
+
+    // Guardar en historial
+    let convId = conversationId;
+    if (!convId) {
+      const convResult = await db.query(`
+        INSERT INTO chat_conversations (user_id, title)
+        VALUES ($1, $2) RETURNING id
+      `, [req.user?.id, message.substring(0, 50)]);
+      convId = convResult.rows[0].id;
+    }
+
+    await db.query(`
+      INSERT INTO chat_messages (conversation_id, role, content)
+      VALUES ($1, 'user', $2), ($1, 'assistant', $3)
+    `, [convId, message, response]);
+
+    res.json({
+      success: true,
+      response,
+      conversationId: convId,
+      sources: searchResult.rows.map(p => ({
+        type: 'product',
+        codigo: p.codigo,
+        descripcion: p.descripcion
+      }))
+    });
+
+  } catch (error: any) {
+    console.error('[CHAT] Error:', error);
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// GET /api/chat/history
+router.get('/history', async (req: any, res) => {
+  try {
+    const result = await db.query(`
+      SELECT * FROM chat_conversations
+      WHERE user_id = $1
+      ORDER BY updated_at DESC
+      LIMIT 20
+    `, [req.user?.id]);
+    res.json({ success: true, conversations: result.rows });
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+export default router;
+```
+
+---
+
+## TAREA 5: API DE PRE-COTIZACIÓN
+
+Crear `server/routes/pre-quote.ts`:
+
+```typescript
+// server/routes/pre-quote.ts
+import express from 'express';
+import { db } from '../db';
+
+const router = express.Router();
+
+// POST /api/pre-quote/calculate
+router.post('/calculate', async (req: any, res) => {
+  try {
+    const { dn, length, systemType } = req.body;
+
+    if (!dn || !length) {
+      return res.status(400).json({
+        success: false,
+        error: 'DN y longitud son requeridos'
+      });
+    }
+
+    // Calcular materiales
+    const tubeLength = 5.8; // metros por tramo
+    const tubeCount = Math.ceil(length / tubeLength);
+
+    // Fittings estimados según longitud
+    const elbows90 = Math.ceil(length / 30); // 1 codo cada 30m
+    const elbows45 = Math.ceil(length / 50); // 1 codo 45 cada 50m
+    const tees = Math.ceil(length / 40); // 1 tee cada 40m
+    const supports = Math.ceil(length / 3); // 1 soporte cada 3m
+    const couplings = tubeCount - 1; // Uniones entre tubos
+
+    // Buscar productos
+    const products = await db.query(`
+      SELECT codigo, descripcion, dn, subcategoria, precio_lista
+      FROM products
+      WHERE dn = $1 AND is_active = true
+    `, [dn]);
+
+    const productMap = new Map(
+      products.rows.map((p: any) => [p.subcategoria, p])
+    );
+
+    const materials: any[] = [];
+    let subtotal = 0;
+
+    // Tubería
+    const tube = productMap.get('tuberia');
+    if (tube) {
+      const lineTotal = tubeCount * Number(tube.precio_lista);
+      materials.push({
+        codigo: tube.codigo,
+        descripcion: tube.descripcion,
+        cantidad: tubeCount,
+        precioUnitario: Number(tube.precio_lista),
+        total: lineTotal
+      });
+      subtotal += lineTotal;
+    }
+
+    // Codos 90
+    const elbow90 = productMap.get('codo_90');
+    if (elbow90 && elbows90 > 0) {
+      const lineTotal = elbows90 * Number(elbow90.precio_lista);
+      materials.push({
+        codigo: elbow90.codigo,
+        descripcion: elbow90.descripcion,
+        cantidad: elbows90,
+        precioUnitario: Number(elbow90.precio_lista),
+        total: lineTotal
+      });
+      subtotal += lineTotal;
+    }
+
+    // Codos 45
+    const elbow45 = productMap.get('codo_45');
+    if (elbow45 && elbows45 > 0) {
+      const lineTotal = elbows45 * Number(elbow45.precio_lista);
+      materials.push({
+        codigo: elbow45.codigo,
+        descripcion: elbow45.descripcion,
+        cantidad: elbows45,
+        precioUnitario: Number(elbow45.precio_lista),
+        total: lineTotal
+      });
+      subtotal += lineTotal;
+    }
+
+    // Tees
+    const tee = productMap.get('tee');
+    if (tee && tees > 0) {
+      const lineTotal = tees * Number(tee.precio_lista);
+      materials.push({
+        codigo: tee.codigo,
+        descripcion: tee.descripcion,
+        cantidad: tees,
+        precioUnitario: Number(tee.precio_lista),
+        total: lineTotal
+      });
+      subtotal += lineTotal;
+    }
+
+    // Coples
+    const coupling = productMap.get('cople');
+    if (coupling && couplings > 0) {
+      const lineTotal = couplings * Number(coupling.precio_lista);
+      materials.push({
+        codigo: coupling.codigo,
+        descripcion: coupling.descripcion,
+        cantidad: couplings,
+        precioUnitario: Number(coupling.precio_lista),
+        total: lineTotal
+      });
+      subtotal += lineTotal;
+    }
+
+    // Soportes
+    const support = productMap.get('soporte');
+    if (support && supports > 0) {
+      const lineTotal = supports * Number(support.precio_lista);
+      materials.push({
+        codigo: support.codigo,
+        descripcion: support.descripcion,
+        cantidad: supports,
+        precioUnitario: Number(support.precio_lista),
+        total: lineTotal
+      });
+      subtotal += lineTotal;
+    }
+
+    res.json({
+      success: true,
+      preQuote: {
+        dn,
+        length,
+        systemType: systemType || 'linear',
+        materials,
+        subtotal,
+        iva: subtotal * 0.16,
+        total: subtotal * 1.16
+      }
+    });
+
+  } catch (error: any) {
+    console.error('[PRE-QUOTE] Error:', error);
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+export default router;
+```
+
+---
+
+## TAREA 6: API DE RAG/SEARCH
+
+Crear `server/routes/rag.ts`:
+
+```typescript
+// server/routes/rag.ts
+import express from 'express';
+import { db } from '../db';
+
+const router = express.Router();
+
+// POST /api/rag/search
+router.post('/search', async (req, res) => {
+  try {
+    const { query, limit = 5 } = req.body;
+
+    if (!query) {
+      return res.status(400).json({ success: false, error: 'Query requerido' });
+    }
+
+    // Búsqueda en productos
+    const products = await db.query(`
+      SELECT codigo, descripcion, dn, subcategoria, precio_lista,
+             ts_rank(to_tsvector('spanish', descripcion), plainto_tsquery('spanish', $1)) as rank
+      FROM products
+      WHERE to_tsvector('spanish', descripcion) @@ plainto_tsquery('spanish', $1)
+         OR descripcion ILIKE $2
+         OR codigo ILIKE $2
+      ORDER BY rank DESC
+      LIMIT $3
+    `, [query, `%${query}%`, limit]);
+
+    // Búsqueda en documentos RAG (si existen)
+    let documents: any[] = [];
+    try {
+      const docsResult = await db.query(`
+        SELECT title, content, source, category
+        FROM rag_documents
+        WHERE content ILIKE $1 OR title ILIKE $1
+        LIMIT $2
+      `, [`%${query}%`, limit]);
+      documents = docsResult.rows;
+    } catch (e) {
+      // Tabla puede no existir todavía
+    }
+
+    res.json({
+      success: true,
+      results: {
+        products: products.rows,
+        documents,
+        totalProducts: products.rows.length,
+        totalDocuments: documents.length
+      }
+    });
+
+  } catch (error: any) {
+    console.error('[RAG] Error:', error);
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+export default router;
+```
+
+---
+
+## TAREA 7: REGISTRAR RUTAS EN SERVER
+
+En `server/index.ts` o archivo principal de rutas:
+
+```typescript
+// Importar rutas
+import categoryRoutes from './routes/categories';
+import chatRoutes from './routes/chat';
+import preQuoteRoutes from './routes/pre-quote';
+import ragRoutes from './routes/rag';
+import { seedProducts } from './seeds/products';
+
+// ═══════════════════════════════════════════════════════════════
+// EJECUTAR SEEDS AL INICIAR (después de conectar BD)
+// ═══════════════════════════════════════════════════════════════
+async function runSeeds() {
+  try {
+    console.log('[SERVER] Ejecutando seeds...');
+    await seedProducts();
+    console.log('[SERVER] Seeds completados');
+  } catch (error) {
+    console.error('[SERVER] Error en seeds (no fatal):', error);
+  }
+}
+
+// Llamar después de inicializar BD
+runSeeds();
+
+// ═══════════════════════════════════════════════════════════════
+// REGISTRAR RUTAS
+// ═══════════════════════════════════════════════════════════════
+app.use('/api/categories', categoryRoutes);
+app.use('/api/chat', chatRoutes);
+app.use('/api/pre-quote', preQuoteRoutes);
+app.use('/api/rag', ragRoutes);
+```
+
+---
+
+## TAREA 8: FRONTEND - CONTENIDO DE PESTAÑAS
+
+En el componente del Asistente de Campo, asegurar que las pestañas tengan contenido real:
+
+```tsx
+// Pre-Cotización Tab Content
+function PreCotizacionTab() {
+  const [dn, setDn] = useState(50);
+  const [length, setLength] = useState(100);
+  const [result, setResult] = useState<any>(null);
+  const [loading, setLoading] = useState(false);
+
+  const calculate = async () => {
+    setLoading(true);
+    try {
+      const res = await fetch('/api/pre-quote/calculate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dn, length })
+      });
+      const data = await res.json();
+      if (data.success) setResult(data.preQuote);
+    } catch (e) {
+      console.error(e);
+    }
+    setLoading(false);
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="grid grid-cols-2 gap-4">
+        <div>
+          <label>Diámetro (DN)</label>
+          <select value={dn} onChange={e => setDn(Number(e.target.value))}>
+            {[20, 25, 40, 50, 63, 80, 100].map(d => (
+              <option key={d} value={d}>DN{d}</option>
+            ))}
+          </select>
+        </div>
+        <div>
+          <label>Longitud (m)</label>
+          <input type="number" value={length} onChange={e => setLength(Number(e.target.value))} />
+        </div>
+      </div>
+      <button onClick={calculate} disabled={loading}>
+        {loading ? 'Calculando...' : 'Generar Pre-Cotización'}
+      </button>
+
+      {result && (
+        <div className="mt-4">
+          <h3>Lista de Materiales</h3>
+          <table>
+            <thead>
+              <tr><th>Código</th><th>Descripción</th><th>Cant.</th><th>P.Unit</th><th>Total</th></tr>
+            </thead>
+            <tbody>
+              {result.materials.map((m: any) => (
+                <tr key={m.codigo}>
+                  <td>{m.codigo}</td>
+                  <td>{m.descripcion}</td>
+                  <td>{m.cantidad}</td>
+                  <td>${m.precioUnitario}</td>
+                  <td>${m.total.toFixed(2)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <div className="mt-4 text-right">
+            <p>Subtotal: ${result.subtotal.toFixed(2)}</p>
+            <p>IVA (16%): ${result.iva.toFixed(2)}</p>
+            <p className="font-bold">Total: ${result.total.toFixed(2)}</p>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// Chat IA Tab Content
+function ChatIATab() {
+  const [message, setMessage] = useState('');
+  const [messages, setMessages] = useState<any[]>([]);
+  const [loading, setLoading] = useState(false);
+
+  const send = async () => {
+    if (!message.trim()) return;
+
+    setMessages(prev => [...prev, { role: 'user', content: message }]);
+    setLoading(true);
+
+    try {
+      const res = await fetch('/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message })
+      });
+      const data = await res.json();
+      if (data.success) {
+        setMessages(prev => [...prev, {
+          role: 'assistant',
+          content: data.response,
+          sources: data.sources
+        }]);
+      }
+    } catch (e) {
+      console.error(e);
+    }
+
+    setMessage('');
+    setLoading(false);
+  };
+
+  return (
+    <div className="flex flex-col h-[500px]">
+      <div className="flex-1 overflow-y-auto p-4 space-y-4">
+        {messages.map((m, i) => (
+          <div key={i} className={`p-3 rounded ${m.role === 'user' ? 'bg-blue-100 ml-auto' : 'bg-gray-100'}`}>
+            <p>{m.content}</p>
+            {m.sources?.length > 0 && (
+              <div className="text-xs text-gray-500 mt-2">
+                Fuentes: {m.sources.map((s: any) => s.codigo).join(', ')}
+              </div>
+            )}
+          </div>
+        ))}
+        {loading && <div className="text-center">Pensando...</div>}
+      </div>
+      <div className="border-t p-4 flex gap-2">
+        <input
+          value={message}
+          onChange={e => setMessage(e.target.value)}
+          placeholder="Pregunta sobre productos AIRpipe..."
+          onKeyPress={e => e.key === 'Enter' && send()}
+          className="flex-1 p-2 border rounded"
+        />
+        <button onClick={send} disabled={loading}>Enviar</button>
+      </div>
+    </div>
+  );
+}
+```
+
+---
+
+## ✅ VERIFICACIÓN OBLIGATORIA POST-DEPLOY
+
+### En consola del servidor debe aparecer:
+```
+[SERVER] Ejecutando seeds...
+[SEED] Iniciando carga de productos AIRpipe...
+[SEED] ✓ Creado: AP-T20-580
+[SEED] ✓ Creado: AP-T25-580
+... (65 productos)
+[SEED] ✅ Productos: 65 creados, 0 existentes
+[SERVER] Seeds completados
+```
+
+### APIs que deben responder 200:
+```bash
+curl https://airpipe.replit.app/api/products
+# Debe retornar array con 65 productos
+
+curl https://airpipe.replit.app/api/categories
+# Debe retornar "Tubería AIRpipe"
+
+curl -X POST https://airpipe.replit.app/api/chat \
+  -H "Content-Type: application/json" \
+  -d '{"message":"info de DN50"}'
+# Debe retornar respuesta con productos
+
+curl -X POST https://airpipe.replit.app/api/pre-quote/calculate \
+  -H "Content-Type: application/json" \
+  -d '{"dn":50,"length":100}'
+# Debe retornar lista de materiales
+```
+
+### En la UI:
+- [ ] Productos muestra 65 items
+- [ ] Pre-Cotización genera lista de materiales
+- [ ] Chat IA responde preguntas
+- [ ] Calculadora Sizing sigue funcionando
+
+---
+
+## 📁 RESUMEN DE ARCHIVOS A CREAR/MODIFICAR
+
+```
+server/
+├── seeds/
+│   └── products.ts          # CREAR: 65 productos
+├── routes/
+│   ├── categories.ts        # CREAR: CRUD categorías
+│   ├── chat.ts              # CREAR: Chat con OpenAI
+│   ├── pre-quote.ts         # CREAR: Pre-cotización
+│   └── rag.ts               # CREAR: Búsqueda RAG
+└── index.ts                 # MODIFICAR: Registrar rutas + seeds
+
+client/src/
+└── components/
+    └── FieldAssistant.tsx   # MODIFICAR: Contenido de pestañas
+```
+
+---
+
+**ESTE PROMPT DEBE RESULTAR EN UN SISTEMA FUNCIONAL COMPLETO**
+
+*No hay excusas para fallar si se siguen estas instrucciones al pie de la letra.*

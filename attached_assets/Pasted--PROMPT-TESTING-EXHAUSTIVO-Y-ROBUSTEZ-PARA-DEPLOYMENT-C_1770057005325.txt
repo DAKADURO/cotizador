@@ -1,0 +1,1123 @@
+# PROMPT: TESTING EXHAUSTIVO Y ROBUSTEZ PARA DEPLOYMENT
+
+## Contexto del Problema
+
+La aplicación AIRpipe ha experimentado **más de 10 fallas en deployment**. Se identificaron problemas como:
+
+1. **Incompatibilidad Express 5**: Patrones de ruta como `app.all("/api/{*path}", ...)` no funcionan
+2. **Variables de entorno incorrectas**: Código usando `OPENAI_API_KEY` cuando la integración usa `AI_INTEGRATIONS_OPENAI_API_KEY`
+3. **Errores no capturados** que crashean el servidor
+4. **Conexiones de BD no resilientes**
+
+---
+
+## FASE 1: AUDITORÍA DE CÓDIGO
+
+### 1.1 Verificar Compatibilidad Express 5
+
+```typescript
+// ❌ INCORRECTO - No funciona en Express 5
+app.all("/api/{*path}", handler);
+app.get("/api/{*splat}", handler);
+
+// ✅ CORRECTO - Compatible con Express 4 y 5
+app.use("/api", handler);
+app.get("/api/*", handler);
+```
+
+**Acción**: Buscar y reemplazar todos los patrones `{*path}`, `{*splat}`, `{*any}` en rutas.
+
+```bash
+# Buscar patrones problemáticos
+grep -r "{*" server/
+grep -r "{\*" server/
+```
+
+### 1.2 Verificar Variables de Entorno
+
+Crear archivo `server/utils/env-validator.ts`:
+
+```typescript
+// server/utils/env-validator.ts
+
+interface EnvConfig {
+  required: string[];
+  optional: string[];
+  fallbacks: Record<string, string[]>;
+}
+
+const envConfig: EnvConfig = {
+  required: [
+    'DATABASE_URL',
+    'SESSION_SECRET'
+  ],
+  optional: [
+    'QDRANT_URL',
+    'QDRANT_API_KEY',
+    'RESEND_API_KEY',
+    'NODE_ENV'
+  ],
+  fallbacks: {
+    // Si no existe la primera, usar la segunda
+    'OPENAI_API_KEY': ['AI_INTEGRATIONS_OPENAI_API_KEY', 'OPENAI_API_KEY'],
+  }
+};
+
+export function validateEnv(): { valid: boolean; errors: string[]; warnings: string[] } {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+
+  // Verificar requeridas
+  for (const key of envConfig.required) {
+    if (!process.env[key]) {
+      errors.push(`❌ Variable requerida faltante: ${key}`);
+    }
+  }
+
+  // Verificar opcionales
+  for (const key of envConfig.optional) {
+    if (!process.env[key]) {
+      warnings.push(`⚠️ Variable opcional no configurada: ${key}`);
+    }
+  }
+
+  // Aplicar fallbacks
+  for (const [target, sources] of Object.entries(envConfig.fallbacks)) {
+    let value: string | undefined;
+    for (const source of sources) {
+      if (process.env[source]) {
+        value = process.env[source];
+        if (source !== target) {
+          console.log(`📋 Usando ${source} como fallback para ${target}`);
+        }
+        break;
+      }
+    }
+    if (value) {
+      process.env[target] = value;
+    } else {
+      warnings.push(`⚠️ Ningún fallback encontrado para ${target}`);
+    }
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    warnings
+  };
+}
+
+export function getEnvWithFallback(key: string, fallbacks: string[] = []): string | undefined {
+  if (process.env[key]) return process.env[key];
+
+  for (const fallback of fallbacks) {
+    if (process.env[fallback]) {
+      return process.env[fallback];
+    }
+  }
+
+  return undefined;
+}
+
+export function requireEnv(key: string, fallbacks: string[] = []): string {
+  const value = getEnvWithFallback(key, fallbacks);
+  if (!value) {
+    throw new Error(`Variable de entorno requerida no encontrada: ${key} (fallbacks: ${fallbacks.join(', ')})`);
+  }
+  return value;
+}
+```
+
+### 1.3 Usar en index.ts
+
+```typescript
+// server/index.ts - Al inicio del archivo
+
+import { validateEnv } from './utils/env-validator';
+
+// Validar entorno antes de iniciar
+const envValidation = validateEnv();
+
+if (!envValidation.valid) {
+  console.error('❌ ERRORES DE CONFIGURACIÓN:');
+  envValidation.errors.forEach(e => console.error(e));
+  process.exit(1);
+}
+
+if (envValidation.warnings.length > 0) {
+  console.warn('⚠️ ADVERTENCIAS DE CONFIGURACIÓN:');
+  envValidation.warnings.forEach(w => console.warn(w));
+}
+
+console.log('✅ Variables de entorno validadas correctamente');
+```
+
+---
+
+## FASE 2: MANEJO DE ERRORES GLOBAL
+
+### 2.1 Error Handler Centralizado
+
+```typescript
+// server/middleware/error-handler.ts
+
+import { Request, Response, NextFunction } from 'express';
+
+export interface AppError extends Error {
+  statusCode?: number;
+  code?: string;
+  isOperational?: boolean;
+}
+
+export function errorHandler(
+  err: AppError,
+  req: Request,
+  res: Response,
+  next: NextFunction
+) {
+  // Log del error
+  console.error('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
+  console.error(`🔴 ERROR [${new Date().toISOString()}]`);
+  console.error(`   Ruta: ${req.method} ${req.path}`);
+  console.error(`   Mensaje: ${err.message}`);
+  console.error(`   Stack: ${err.stack}`);
+  console.error('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
+
+  // Determinar código de estado
+  const statusCode = err.statusCode || 500;
+
+  // Respuesta según ambiente
+  const isDev = process.env.NODE_ENV !== 'production';
+
+  res.status(statusCode).json({
+    success: false,
+    error: {
+      message: err.isOperational ? err.message : 'Error interno del servidor',
+      code: err.code || 'INTERNAL_ERROR',
+      ...(isDev && { stack: err.stack, details: err.message })
+    }
+  });
+}
+
+// Wrapper para async handlers
+export function asyncHandler(fn: Function) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    Promise.resolve(fn(req, res, next)).catch(next);
+  };
+}
+
+// Crear errores operacionales
+export function createError(message: string, statusCode: number, code?: string): AppError {
+  const error: AppError = new Error(message);
+  error.statusCode = statusCode;
+  error.code = code;
+  error.isOperational = true;
+  return error;
+}
+```
+
+### 2.2 Capturar Errores No Manejados
+
+```typescript
+// server/index.ts - Al final del archivo
+
+// Manejar promesas rechazadas no capturadas
+process.on('unhandledRejection', (reason: Error) => {
+  console.error('❌ UNHANDLED REJECTION:', reason);
+  // NO hacer process.exit() - dejar que el error handler lo maneje
+});
+
+// Manejar excepciones no capturadas
+process.on('uncaughtException', (error: Error) => {
+  console.error('❌ UNCAUGHT EXCEPTION:', error);
+  // Dar tiempo para logs antes de salir
+  setTimeout(() => {
+    process.exit(1);
+  }, 1000);
+});
+
+// Manejar señales de terminación
+process.on('SIGTERM', () => {
+  console.log('📴 SIGTERM recibido, cerrando servidor...');
+  server.close(() => {
+    console.log('✅ Servidor cerrado correctamente');
+    process.exit(0);
+  });
+});
+```
+
+---
+
+## FASE 3: RESILIENCIA DE BASE DE DATOS
+
+### 3.1 Pool de Conexiones Robusto
+
+```typescript
+// server/db/index.ts
+
+import { Pool, neonConfig } from '@neondatabase/serverless';
+import { drizzle } from 'drizzle-orm/neon-serverless';
+import ws from 'ws';
+
+// Configurar WebSocket para Neon
+neonConfig.webSocketConstructor = ws;
+
+// Configuración robusta del pool
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  max: 10,                    // Máximo de conexiones
+  idleTimeoutMillis: 30000,   // Timeout de conexiones idle
+  connectionTimeoutMillis: 10000, // Timeout de conexión
+});
+
+// Manejar errores del pool
+pool.on('error', (err) => {
+  console.error('❌ Error inesperado en pool de BD:', err);
+});
+
+// Verificar conexión al iniciar
+export async function testConnection(): Promise<boolean> {
+  try {
+    const client = await pool.connect();
+    await client.query('SELECT 1');
+    client.release();
+    console.log('✅ Conexión a base de datos verificada');
+    return true;
+  } catch (error) {
+    console.error('❌ Error conectando a base de datos:', error);
+    return false;
+  }
+}
+
+// Query con reintentos
+export async function queryWithRetry<T>(
+  queryFn: () => Promise<T>,
+  maxRetries: number = 3,
+  delay: number = 1000
+): Promise<T> {
+  let lastError: Error | null = null;
+
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    try {
+      return await queryFn();
+    } catch (error) {
+      lastError = error as Error;
+      console.warn(`⚠️ Intento ${attempt}/${maxRetries} falló:`, error);
+
+      if (attempt < maxRetries) {
+        await new Promise(resolve => setTimeout(resolve, delay * attempt));
+      }
+    }
+  }
+
+  throw lastError;
+}
+
+export const db = drizzle(pool);
+export { pool };
+```
+
+### 3.2 Health Check Endpoint
+
+```typescript
+// server/routes/health.ts
+
+import { Router } from 'express';
+import { pool } from '../db';
+
+const router = Router();
+
+router.get('/health', async (req, res) => {
+  const health = {
+    status: 'ok',
+    timestamp: new Date().toISOString(),
+    uptime: process.uptime(),
+    checks: {} as Record<string, any>
+  };
+
+  // Check base de datos
+  try {
+    const start = Date.now();
+    const client = await pool.connect();
+    await client.query('SELECT 1');
+    client.release();
+    health.checks.database = {
+      status: 'ok',
+      latency: Date.now() - start
+    };
+  } catch (error) {
+    health.status = 'degraded';
+    health.checks.database = {
+      status: 'error',
+      message: (error as Error).message
+    };
+  }
+
+  // Check memoria
+  const memUsage = process.memoryUsage();
+  health.checks.memory = {
+    status: 'ok',
+    heapUsed: Math.round(memUsage.heapUsed / 1024 / 1024) + 'MB',
+    heapTotal: Math.round(memUsage.heapTotal / 1024 / 1024) + 'MB',
+    rss: Math.round(memUsage.rss / 1024 / 1024) + 'MB'
+  };
+
+  // Check Qdrant (si está configurado)
+  if (process.env.QDRANT_URL) {
+    try {
+      const response = await fetch(`${process.env.QDRANT_URL}/collections`, {
+        headers: process.env.QDRANT_API_KEY
+          ? { 'api-key': process.env.QDRANT_API_KEY }
+          : {}
+      });
+      health.checks.qdrant = {
+        status: response.ok ? 'ok' : 'error',
+        statusCode: response.status
+      };
+    } catch (error) {
+      health.checks.qdrant = {
+        status: 'error',
+        message: (error as Error).message
+      };
+    }
+  }
+
+  const statusCode = health.status === 'ok' ? 200 : 503;
+  res.status(statusCode).json(health);
+});
+
+// Endpoint simple para load balancers
+router.get('/ping', (req, res) => {
+  res.send('pong');
+});
+
+export default router;
+```
+
+---
+
+## FASE 4: TESTING EXHAUSTIVO
+
+### 4.1 Script de Tests Automatizados
+
+```typescript
+// server/tests/integration.test.ts
+
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+
+const BASE_URL = process.env.TEST_URL || 'http://localhost:5000';
+
+describe('API Integration Tests', () => {
+
+  describe('Health Checks', () => {
+    it('GET /api/health debería retornar status ok', async () => {
+      const res = await fetch(`${BASE_URL}/api/health`);
+      const data = await res.json();
+
+      expect(res.status).toBe(200);
+      expect(data.status).toBe('ok');
+      expect(data.checks.database.status).toBe('ok');
+    });
+
+    it('GET /api/ping debería retornar pong', async () => {
+      const res = await fetch(`${BASE_URL}/api/ping`);
+      const text = await res.text();
+
+      expect(res.status).toBe(200);
+      expect(text).toBe('pong');
+    });
+  });
+
+  describe('Autenticación', () => {
+    it('POST /api/auth/login sin credenciales debería fallar', async () => {
+      const res = await fetch(`${BASE_URL}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({})
+      });
+
+      expect(res.status).toBe(400);
+    });
+
+    it('POST /api/auth/login con credenciales incorrectas debería retornar 401', async () => {
+      const res = await fetch(`${BASE_URL}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'fake@fake.com',
+          password: 'wrongpassword'
+        })
+      });
+
+      expect(res.status).toBe(401);
+    });
+  });
+
+  describe('Sizing Calculator', () => {
+    it('POST /api/sizing con datos válidos debería calcular', async () => {
+      const res = await fetch(`${BASE_URL}/api/sizing/calculate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          flowRate: 100,
+          pressure: 7,
+          length: 50
+        })
+      });
+
+      expect(res.status).toBe(200);
+      const data = await res.json();
+      expect(data).toHaveProperty('recommendedDiameter');
+    });
+
+    it('POST /api/sizing con datos inválidos debería retornar 400', async () => {
+      const res = await fetch(`${BASE_URL}/api/sizing/calculate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          flowRate: -100, // Inválido
+          pressure: 7,
+          length: 50
+        })
+      });
+
+      expect(res.status).toBe(400);
+    });
+  });
+
+  describe('Chat/RAG', () => {
+    it('POST /api/chat sin mensaje debería fallar', async () => {
+      const res = await fetch(`${BASE_URL}/api/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({})
+      });
+
+      expect(res.status).toBe(400);
+    });
+
+    it('POST /api/chat con mensaje válido debería responder', async () => {
+      const res = await fetch(`${BASE_URL}/api/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: '¿Qué diámetros de tubería tienen disponibles?'
+        })
+      });
+
+      expect(res.status).toBe(200);
+      const data = await res.json();
+      expect(data).toHaveProperty('response');
+    });
+  });
+
+  describe('Rutas Protegidas', () => {
+    it('GET /api/quotes sin autenticación debería retornar 401', async () => {
+      const res = await fetch(`${BASE_URL}/api/quotes`);
+      expect(res.status).toBe(401);
+    });
+
+    it('GET /api/admin/products sin ser admin debería retornar 403', async () => {
+      const res = await fetch(`${BASE_URL}/api/admin/products`);
+      expect([401, 403]).toContain(res.status);
+    });
+  });
+
+  describe('Edge Cases', () => {
+    it('GET /api/ruta-inexistente debería retornar 404', async () => {
+      const res = await fetch(`${BASE_URL}/api/ruta-inexistente`);
+      expect(res.status).toBe(404);
+    });
+
+    it('POST con JSON malformado debería retornar 400', async () => {
+      const res = await fetch(`${BASE_URL}/api/sizing/calculate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: 'esto no es JSON válido'
+      });
+
+      expect(res.status).toBe(400);
+    });
+
+    it('Debería manejar caracteres especiales en queries', async () => {
+      const res = await fetch(`${BASE_URL}/api/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: "Test con émojis 🔧 y caractères espëciales <script>alert('xss')</script>"
+        })
+      });
+
+      // No debería crashear
+      expect([200, 400]).toContain(res.status);
+    });
+
+    it('Debería manejar payloads muy grandes', async () => {
+      const largeMessage = 'a'.repeat(100000);
+      const res = await fetch(`${BASE_URL}/api/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: largeMessage })
+      });
+
+      // Debería rechazar o truncar, no crashear
+      expect([200, 400, 413]).toContain(res.status);
+    });
+  });
+});
+```
+
+### 4.2 Script de Testing Manual
+
+```bash
+#!/bin/bash
+# server/tests/manual-test.sh
+
+BASE_URL="${1:-http://localhost:5000}"
+
+echo "🧪 Testing AIRpipe API - $BASE_URL"
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+
+# Health Check
+echo -n "1. Health Check: "
+HEALTH=$(curl -s "$BASE_URL/api/health")
+if echo "$HEALTH" | grep -q '"status":"ok"'; then
+  echo "✅ OK"
+else
+  echo "❌ FAIL"
+  echo "   Response: $HEALTH"
+fi
+
+# Ping
+echo -n "2. Ping: "
+PING=$(curl -s "$BASE_URL/api/ping")
+if [ "$PING" = "pong" ]; then
+  echo "✅ OK"
+else
+  echo "❌ FAIL - Got: $PING"
+fi
+
+# Login (should fail without credentials)
+echo -n "3. Login sin credenciales: "
+LOGIN=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE_URL/api/auth/login" \
+  -H "Content-Type: application/json" \
+  -d '{}')
+if [ "$LOGIN" = "400" ]; then
+  echo "✅ OK (400 esperado)"
+else
+  echo "❌ FAIL - Got: $LOGIN"
+fi
+
+# Sizing Calculator
+echo -n "4. Sizing Calculator: "
+SIZING=$(curl -s -X POST "$BASE_URL/api/sizing/calculate" \
+  -H "Content-Type: application/json" \
+  -d '{"flowRate": 100, "pressure": 7, "length": 50}')
+if echo "$SIZING" | grep -q 'recommendedDiameter\|diameter\|result'; then
+  echo "✅ OK"
+else
+  echo "❌ FAIL"
+  echo "   Response: $SIZING"
+fi
+
+# Chat endpoint
+echo -n "5. Chat endpoint: "
+CHAT=$(curl -s -X POST "$BASE_URL/api/chat" \
+  -H "Content-Type: application/json" \
+  -d '{"message": "Hola, ¿qué diámetros tienen?"}')
+if echo "$CHAT" | grep -q 'response\|message\|content'; then
+  echo "✅ OK"
+else
+  echo "⚠️ Check response"
+  echo "   Response: ${CHAT:0:200}..."
+fi
+
+# 404 handling
+echo -n "6. 404 Handling: "
+NOT_FOUND=$(curl -s -o /dev/null -w "%{http_code}" "$BASE_URL/api/ruta-que-no-existe")
+if [ "$NOT_FOUND" = "404" ]; then
+  echo "✅ OK"
+else
+  echo "❌ FAIL - Got: $NOT_FOUND"
+fi
+
+# Malformed JSON
+echo -n "7. Malformed JSON: "
+MALFORMED=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE_URL/api/chat" \
+  -H "Content-Type: application/json" \
+  -d 'esto no es JSON')
+if [ "$MALFORMED" = "400" ]; then
+  echo "✅ OK"
+else
+  echo "❌ FAIL - Got: $MALFORMED"
+fi
+
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+echo "🏁 Testing completado"
+```
+
+---
+
+## FASE 5: VALIDACIÓN DE INPUTS
+
+### 5.1 Schema de Validación con Zod
+
+```typescript
+// server/validators/schemas.ts
+
+import { z } from 'zod';
+
+// Schema para sizing calculator
+export const sizingSchema = z.object({
+  flowRate: z.number()
+    .positive('El caudal debe ser positivo')
+    .max(10000, 'Caudal máximo excedido'),
+  pressure: z.number()
+    .min(1, 'Presión mínima: 1 bar')
+    .max(16, 'Presión máxima: 16 bar'),
+  length: z.number()
+    .positive('La longitud debe ser positiva')
+    .max(10000, 'Longitud máxima excedida'),
+  systemType: z.enum(['linear', 'loop']).optional().default('linear'),
+  fittingsCount: z.number().int().min(0).optional().default(0)
+});
+
+// Schema para chat
+export const chatSchema = z.object({
+  message: z.string()
+    .min(1, 'El mensaje no puede estar vacío')
+    .max(4000, 'Mensaje demasiado largo (máx 4000 caracteres)'),
+  conversationId: z.string().uuid().optional(),
+  context: z.object({
+    distributorId: z.number().optional(),
+    quotationId: z.number().optional()
+  }).optional()
+});
+
+// Schema para login
+export const loginSchema = z.object({
+  email: z.string().email('Email inválido'),
+  password: z.string().min(6, 'Contraseña debe tener al menos 6 caracteres')
+});
+
+// Schema para prequote
+export const prequoteSchema = z.object({
+  customerName: z.string().min(2, 'Nombre muy corto'),
+  customerEmail: z.string().email().optional(),
+  items: z.array(z.object({
+    productCode: z.string(),
+    quantity: z.number().int().positive(),
+    diameter: z.number().optional()
+  })).min(1, 'Debe incluir al menos un producto'),
+  notes: z.string().max(2000).optional()
+});
+
+// Middleware de validación genérico
+export function validate<T>(schema: z.ZodSchema<T>) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    try {
+      req.body = schema.parse(req.body);
+      next();
+    } catch (error) {
+      if (error instanceof z.ZodError) {
+        res.status(400).json({
+          success: false,
+          error: {
+            code: 'VALIDATION_ERROR',
+            message: 'Datos inválidos',
+            details: error.errors.map(e => ({
+              field: e.path.join('.'),
+              message: e.message
+            }))
+          }
+        });
+      } else {
+        next(error);
+      }
+    }
+  };
+}
+```
+
+### 5.2 Aplicar Validación en Rutas
+
+```typescript
+// server/routes/sizing.ts
+
+import { Router } from 'express';
+import { validate, sizingSchema } from '../validators/schemas';
+import { asyncHandler } from '../middleware/error-handler';
+
+const router = Router();
+
+router.post('/calculate',
+  validate(sizingSchema),
+  asyncHandler(async (req, res) => {
+    const { flowRate, pressure, length, systemType, fittingsCount } = req.body;
+
+    // Lógica de cálculo...
+    const result = calculateSizing(flowRate, pressure, length, systemType, fittingsCount);
+
+    res.json({
+      success: true,
+      data: result
+    });
+  })
+);
+
+export default router;
+```
+
+---
+
+## FASE 6: RATE LIMITING Y SEGURIDAD
+
+### 6.1 Rate Limiter
+
+```typescript
+// server/middleware/rate-limiter.ts
+
+import rateLimit from 'express-rate-limit';
+
+// Rate limit general
+export const generalLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutos
+  max: 100, // 100 requests por ventana
+  message: {
+    success: false,
+    error: {
+      code: 'RATE_LIMIT_EXCEEDED',
+      message: 'Demasiadas solicitudes, intenta más tarde'
+    }
+  },
+  standardHeaders: true,
+  legacyHeaders: false
+});
+
+// Rate limit para auth (más estricto)
+export const authLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000, // 1 hora
+  max: 10, // 10 intentos de login por hora
+  message: {
+    success: false,
+    error: {
+      code: 'AUTH_RATE_LIMIT',
+      message: 'Demasiados intentos de login, intenta en 1 hora'
+    }
+  }
+});
+
+// Rate limit para chat/AI (costoso)
+export const aiLimiter = rateLimit({
+  windowMs: 60 * 1000, // 1 minuto
+  max: 20, // 20 mensajes por minuto
+  message: {
+    success: false,
+    error: {
+      code: 'AI_RATE_LIMIT',
+      message: 'Demasiadas consultas al asistente, espera un momento'
+    }
+  }
+});
+```
+
+### 6.2 Headers de Seguridad
+
+```typescript
+// server/middleware/security.ts
+
+import helmet from 'helmet';
+import cors from 'cors';
+
+export const securityMiddleware = [
+  helmet({
+    contentSecurityPolicy: {
+      directives: {
+        defaultSrc: ["'self'"],
+        styleSrc: ["'self'", "'unsafe-inline'"],
+        scriptSrc: ["'self'"],
+        imgSrc: ["'self'", 'data:', 'blob:'],
+        connectSrc: ["'self'", process.env.QDRANT_URL || ''].filter(Boolean)
+      }
+    }
+  }),
+  cors({
+    origin: process.env.ALLOWED_ORIGINS?.split(',') || true,
+    credentials: true
+  })
+];
+```
+
+---
+
+## FASE 7: LOGGING ESTRUCTURADO
+
+### 7.1 Logger Profesional
+
+```typescript
+// server/utils/logger.ts
+
+type LogLevel = 'debug' | 'info' | 'warn' | 'error';
+
+interface LogEntry {
+  timestamp: string;
+  level: LogLevel;
+  message: string;
+  context?: Record<string, any>;
+  error?: {
+    name: string;
+    message: string;
+    stack?: string;
+  };
+}
+
+class Logger {
+  private isDev = process.env.NODE_ENV !== 'production';
+
+  private formatEntry(entry: LogEntry): string {
+    if (this.isDev) {
+      // Formato legible para desarrollo
+      const emoji = {
+        debug: '🔍',
+        info: 'ℹ️',
+        warn: '⚠️',
+        error: '🔴'
+      }[entry.level];
+
+      let msg = `${emoji} [${entry.timestamp}] ${entry.message}`;
+      if (entry.context) {
+        msg += ` ${JSON.stringify(entry.context)}`;
+      }
+      if (entry.error) {
+        msg += `\n   Error: ${entry.error.message}`;
+        if (entry.error.stack) {
+          msg += `\n   ${entry.error.stack}`;
+        }
+      }
+      return msg;
+    }
+
+    // JSON para producción (parseable por herramientas de logging)
+    return JSON.stringify(entry);
+  }
+
+  private log(level: LogLevel, message: string, context?: Record<string, any>, error?: Error) {
+    const entry: LogEntry = {
+      timestamp: new Date().toISOString(),
+      level,
+      message,
+      context,
+      error: error ? {
+        name: error.name,
+        message: error.message,
+        stack: error.stack
+      } : undefined
+    };
+
+    const formatted = this.formatEntry(entry);
+
+    if (level === 'error') {
+      console.error(formatted);
+    } else if (level === 'warn') {
+      console.warn(formatted);
+    } else {
+      console.log(formatted);
+    }
+  }
+
+  debug(message: string, context?: Record<string, any>) {
+    if (this.isDev) {
+      this.log('debug', message, context);
+    }
+  }
+
+  info(message: string, context?: Record<string, any>) {
+    this.log('info', message, context);
+  }
+
+  warn(message: string, context?: Record<string, any>) {
+    this.log('warn', message, context);
+  }
+
+  error(message: string, error?: Error, context?: Record<string, any>) {
+    this.log('error', message, context, error);
+  }
+}
+
+export const logger = new Logger();
+```
+
+### 7.2 Middleware de Request Logging
+
+```typescript
+// server/middleware/request-logger.ts
+
+import { Request, Response, NextFunction } from 'express';
+import { logger } from '../utils/logger';
+
+export function requestLogger(req: Request, res: Response, next: NextFunction) {
+  const start = Date.now();
+
+  res.on('finish', () => {
+    const duration = Date.now() - start;
+    const level = res.statusCode >= 400 ? 'warn' : 'info';
+
+    logger[level](`${req.method} ${req.path}`, {
+      status: res.statusCode,
+      duration: `${duration}ms`,
+      ip: req.ip,
+      userAgent: req.get('user-agent')?.slice(0, 50)
+    });
+  });
+
+  next();
+}
+```
+
+---
+
+## FASE 8: CHECKLIST DE DEPLOYMENT
+
+### 8.1 Pre-Deployment Checklist
+
+```typescript
+// server/scripts/pre-deploy-check.ts
+
+async function preDeployCheck() {
+  console.log('🚀 PRE-DEPLOYMENT CHECKLIST');
+  console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n');
+
+  const checks: { name: string; check: () => Promise<boolean> }[] = [
+    {
+      name: 'Variables de entorno',
+      check: async () => {
+        const required = ['DATABASE_URL', 'SESSION_SECRET'];
+        const missing = required.filter(k => !process.env[k]);
+        if (missing.length) {
+          console.log(`   ❌ Faltantes: ${missing.join(', ')}`);
+          return false;
+        }
+        return true;
+      }
+    },
+    {
+      name: 'Conexión a base de datos',
+      check: async () => {
+        try {
+          const { testConnection } = await import('../db');
+          return await testConnection();
+        } catch {
+          return false;
+        }
+      }
+    },
+    {
+      name: 'OpenAI API key',
+      check: async () => {
+        const key = process.env.OPENAI_API_KEY || process.env.AI_INTEGRATIONS_OPENAI_API_KEY;
+        if (!key) {
+          console.log('   ❌ No hay API key de OpenAI');
+          return false;
+        }
+        return true;
+      }
+    },
+    {
+      name: 'TypeScript sin errores',
+      check: async () => {
+        const { execSync } = require('child_process');
+        try {
+          execSync('npx tsc --noEmit', { stdio: 'pipe' });
+          return true;
+        } catch {
+          console.log('   ❌ Hay errores de TypeScript');
+          return false;
+        }
+      }
+    },
+    {
+      name: 'Puerto disponible',
+      check: async () => {
+        const port = process.env.PORT || 5000;
+        const net = require('net');
+        return new Promise(resolve => {
+          const server = net.createServer();
+          server.listen(port, () => {
+            server.close();
+            resolve(true);
+          });
+          server.on('error', () => resolve(false));
+        });
+      }
+    }
+  ];
+
+  let allPassed = true;
+
+  for (const { name, check } of checks) {
+    process.stdout.write(`Verificando: ${name}... `);
+    const passed = await check();
+    console.log(passed ? '✅' : '❌');
+    if (!passed) allPassed = false;
+  }
+
+  console.log('\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
+
+  if (allPassed) {
+    console.log('✅ TODOS LOS CHECKS PASARON - Listo para deploy');
+    process.exit(0);
+  } else {
+    console.log('❌ ALGUNOS CHECKS FALLARON - Corregir antes de deploy');
+    process.exit(1);
+  }
+}
+
+preDeployCheck();
+```
+
+### 8.2 Agregar al package.json
+
+```json
+{
+  "scripts": {
+    "pre-deploy": "tsx server/scripts/pre-deploy-check.ts",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:manual": "bash server/tests/manual-test.sh",
+    "start": "npm run pre-deploy && tsx server/index.ts"
+  }
+}
+```
+
+---
+
+## RESUMEN DE CAMBIOS REQUERIDOS
+
+| Archivo | Cambio |
+|---------|--------|
+| `server/index.ts` | Agregar validación de env, error handlers, graceful shutdown |
+| `server/utils/env-validator.ts` | **NUEVO** - Validar y aplicar fallbacks de env vars |
+| `server/middleware/error-handler.ts` | **NUEVO** - Manejo centralizado de errores |
+| `server/middleware/rate-limiter.ts` | **NUEVO** - Rate limiting |
+| `server/middleware/security.ts` | **NUEVO** - Headers de seguridad |
+| `server/routes/health.ts` | **NUEVO** - Health checks |
+| `server/validators/schemas.ts` | **NUEVO** - Validación con Zod |
+| `server/utils/logger.ts` | **NUEVO** - Logging estructurado |
+| `server/db/index.ts` | Mejorar pool y agregar reintentos |
+| Todas las rutas | Usar `asyncHandler` wrapper |
+| Todas las rutas | Reemplazar `{*path}` por `*` |
+
+---
+
+## ORDEN DE IMPLEMENTACIÓN
+
+1. ✅ **PRIMERO**: Corregir patrones de rutas (`{*path}` → `*`)
+2. ✅ **SEGUNDO**: Implementar env-validator.ts
+3. ✅ **TERCERO**: Agregar error-handler.ts
+4. ✅ **CUARTO**: Implementar health checks
+5. ✅ **QUINTO**: Agregar rate limiting
+6. ✅ **SEXTO**: Implementar validación con Zod
+7. ✅ **SÉPTIMO**: Configurar pre-deploy checks
+8. ✅ **OCTAVO**: Ejecutar tests
+
+¿Listo para implementar estos cambios?

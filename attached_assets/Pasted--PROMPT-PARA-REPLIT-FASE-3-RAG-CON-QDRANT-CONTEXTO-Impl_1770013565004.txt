@@ -1,0 +1,1143 @@
+# PROMPT PARA REPLIT - FASE 3: RAG CON QDRANT
+
+## CONTEXTO
+
+Implementación de **Retrieval-Augmented Generation (RAG)** para el Asistente AIRpipe usando:
+- **Qdrant**: Base de datos vectorial (self-hosted en Hostinger VPS)
+- **OpenAI Embeddings**: `text-embedding-3-small` para vectorizar documentos
+- **OpenAI GPT-4o**: Ya integrado en Replit para generación
+
+**Objetivo:** El agente responderá preguntas técnicas basándose en la documentación oficial de AIRpipe (catálogo, specs, instalación, certificaciones).
+
+---
+
+## ARQUITECTURA
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                         FLUJO RAG                                │
+├─────────────────────────────────────────────────────────────────┤
+│                                                                  │
+│  1. Usuario pregunta: "¿Cuál es el torque para DN80?"           │
+│                              │                                   │
+│                              ▼                                   │
+│  2. Generar embedding de la pregunta (OpenAI)                   │
+│                              │                                   │
+│                              ▼                                   │
+│  3. Buscar chunks similares en Qdrant (top 5)                   │
+│                              │                                   │
+│                              ▼                                   │
+│  4. Construir prompt con contexto relevante                     │
+│                              │                                   │
+│                              ▼                                   │
+│  5. GPT-4o genera respuesta con información precisa             │
+│                              │                                   │
+│                              ▼                                   │
+│  6. Respuesta: "El torque para DN80 es 25-30 Nm según           │
+│                 la guía de instalación (pág. 12)"               │
+│                                                                  │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## PARTE A: SETUP DE QDRANT EN HOSTINGER VPS
+
+### A1. Conectarse al VPS
+
+```bash
+ssh usuario@tu-vps-hostinger.com
+```
+
+### A2. Instalar Docker (si no está)
+
+```bash
+# Actualizar sistema
+sudo apt update && sudo apt upgrade -y
+
+# Instalar Docker
+curl -fsSL https://get.docker.com -o get-docker.sh
+sudo sh get-docker.sh
+
+# Agregar usuario al grupo docker
+sudo usermod -aG docker $USER
+
+# Verificar instalación
+docker --version
+```
+
+### A3. Crear directorio para Qdrant
+
+```bash
+mkdir -p ~/qdrant/storage
+cd ~/qdrant
+```
+
+### A4. Crear docker-compose.yml
+
+```yaml
+# ~/qdrant/docker-compose.yml
+version: '3.8'
+
+services:
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: qdrant-airpipe
+    restart: always
+    ports:
+      - "6333:6333"  # REST API
+      - "6334:6334"  # gRPC
+    volumes:
+      - ./storage:/qdrant/storage
+    environment:
+      - QDRANT__SERVICE__API_KEY=${QDRANT_API_KEY}
+    mem_limit: 1g
+```
+
+### A5. Crear archivo .env
+
+```bash
+# ~/qdrant/.env
+QDRANT_API_KEY=tu-api-key-segura-generada
+```
+
+Generar API key segura:
+```bash
+openssl rand -hex 32
+```
+
+### A6. Iniciar Qdrant
+
+```bash
+cd ~/qdrant
+docker-compose up -d
+
+# Verificar que está corriendo
+docker ps
+curl http://localhost:6333/collections
+```
+
+### A7. Configurar Firewall (permitir acceso desde Replit)
+
+```bash
+# Permitir puerto 6333
+sudo ufw allow 6333/tcp
+
+# O si usas iptables
+sudo iptables -A INPUT -p tcp --dport 6333 -j ACCEPT
+```
+
+### A8. Verificar acceso externo
+
+Desde tu máquina local:
+```bash
+curl http://tu-vps-ip:6333/collections
+```
+
+---
+
+## PARTE B: IMPLEMENTACIÓN EN REPLIT
+
+### TAREA 1: ACTUALIZAR FEATURE FLAGS
+
+Modificar `server/config/features.ts`:
+
+```typescript
+// server/config/features.ts
+
+export const FEATURES = {
+  // ... flags existentes de Fase 1 y 2 ...
+
+  // ═══════════════════════════════════════════════════════════════
+  // FASE 3: RAG con Qdrant
+  // ═══════════════════════════════════════════════════════════════
+
+  // RAG
+  USE_RAG: true,                    // ✅ ACTIVAR RAG
+  RAG_TOP_K: 5,                     // Número de chunks a recuperar
+  RAG_MIN_SCORE: 0.7,               // Score mínimo de similitud
+  RAG_COLLECTION_NAME: 'airpipe_docs',
+
+  // Embeddings
+  EMBEDDING_MODEL: 'text-embedding-3-small',
+  EMBEDDING_DIMENSIONS: 1536,
+
+  // Cache de embeddings
+  CACHE_EMBEDDINGS: true,
+  EMBEDDING_CACHE_TTL_HOURS: 24,
+};
+
+// Configuración de Qdrant
+export const QDRANT_CONFIG = {
+  url: process.env.QDRANT_URL || 'http://tu-vps-ip:6333',
+  apiKey: process.env.QDRANT_API_KEY,
+  collectionName: 'airpipe_docs',
+};
+```
+
+---
+
+### TAREA 2: AGREGAR VARIABLES DE ENTORNO
+
+En Replit Secrets, agregar:
+
+```env
+QDRANT_URL=http://tu-vps-hostinger-ip:6333
+QDRANT_API_KEY=tu-api-key-generada
+```
+
+---
+
+### TAREA 3: INSTALAR DEPENDENCIAS
+
+```bash
+npm install @qdrant/js-client-rest pdf-parse
+```
+
+---
+
+### TAREA 4: CREAR CLIENTE DE QDRANT
+
+Crear `server/services/rag/qdrant-client.ts`:
+
+```typescript
+// server/services/rag/qdrant-client.ts
+
+import { QdrantClient } from '@qdrant/js-client-rest';
+import { QDRANT_CONFIG, FEATURES } from '../../config/features';
+
+// Singleton del cliente Qdrant
+let qdrantClient: QdrantClient | null = null;
+
+export function getQdrantClient(): QdrantClient {
+  if (!qdrantClient) {
+    qdrantClient = new QdrantClient({
+      url: QDRANT_CONFIG.url,
+      apiKey: QDRANT_CONFIG.apiKey,
+    });
+  }
+  return qdrantClient;
+}
+
+/**
+ * Verificar conexión con Qdrant
+ */
+export async function checkQdrantConnection(): Promise<boolean> {
+  try {
+    const client = getQdrantClient();
+    const collections = await client.getCollections();
+    console.log('✅ Qdrant conectado. Colecciones:', collections.collections.map(c => c.name));
+    return true;
+  } catch (error) {
+    console.error('❌ Error conectando a Qdrant:', error);
+    return false;
+  }
+}
+
+/**
+ * Crear colección si no existe
+ */
+export async function ensureCollection(): Promise<void> {
+  const client = getQdrantClient();
+  const collectionName = QDRANT_CONFIG.collectionName;
+
+  try {
+    await client.getCollection(collectionName);
+    console.log(`✅ Colección '${collectionName}' existe`);
+  } catch (error) {
+    // Colección no existe, crearla
+    console.log(`📦 Creando colección '${collectionName}'...`);
+    await client.createCollection(collectionName, {
+      vectors: {
+        size: FEATURES.EMBEDDING_DIMENSIONS,
+        distance: 'Cosine',
+      },
+    });
+    console.log(`✅ Colección '${collectionName}' creada`);
+  }
+}
+
+/**
+ * Buscar documentos similares
+ */
+export async function searchSimilar(
+  embedding: number[],
+  limit: number = FEATURES.RAG_TOP_K,
+  minScore: number = FEATURES.RAG_MIN_SCORE
+): Promise<Array<{
+  id: string;
+  score: number;
+  content: string;
+  metadata: any;
+}>> {
+  const client = getQdrantClient();
+
+  const results = await client.search(QDRANT_CONFIG.collectionName, {
+    vector: embedding,
+    limit,
+    score_threshold: minScore,
+    with_payload: true,
+  });
+
+  return results.map(result => ({
+    id: result.id as string,
+    score: result.score,
+    content: (result.payload as any)?.content || '',
+    metadata: {
+      source: (result.payload as any)?.source,
+      page: (result.payload as any)?.page,
+      section: (result.payload as any)?.section,
+      chunkIndex: (result.payload as any)?.chunk_index,
+    },
+  }));
+}
+
+/**
+ * Insertar documentos en la colección
+ */
+export async function upsertDocuments(
+  documents: Array<{
+    id: string;
+    embedding: number[];
+    content: string;
+    metadata: any;
+  }>
+): Promise<void> {
+  const client = getQdrantClient();
+
+  const points = documents.map(doc => ({
+    id: doc.id,
+    vector: doc.embedding,
+    payload: {
+      content: doc.content,
+      ...doc.metadata,
+    },
+  }));
+
+  await client.upsert(QDRANT_CONFIG.collectionName, {
+    wait: true,
+    points,
+  });
+
+  console.log(`✅ ${documents.length} documentos insertados en Qdrant`);
+}
+
+/**
+ * Obtener estadísticas de la colección
+ */
+export async function getCollectionStats(): Promise<{
+  vectorCount: number;
+  segmentsCount: number;
+}> {
+  const client = getQdrantClient();
+  const info = await client.getCollection(QDRANT_CONFIG.collectionName);
+
+  return {
+    vectorCount: info.points_count || 0,
+    segmentsCount: info.segments_count || 0,
+  };
+}
+
+export const qdrantService = {
+  getClient: getQdrantClient,
+  checkConnection: checkQdrantConnection,
+  ensureCollection,
+  searchSimilar,
+  upsertDocuments,
+  getCollectionStats,
+};
+```
+
+---
+
+### TAREA 5: CREAR SERVICIO DE EMBEDDINGS
+
+Crear `server/services/rag/embeddings.ts`:
+
+```typescript
+// server/services/rag/embeddings.ts
+
+import OpenAI from 'openai';
+import { FEATURES } from '../../config/features';
+
+const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+
+// Cache simple en memoria para embeddings frecuentes
+const embeddingCache = new Map<string, { embedding: number[]; timestamp: number }>();
+
+/**
+ * Generar embedding para un texto
+ */
+export async function generateEmbedding(text: string): Promise<number[]> {
+  // Normalizar texto para cache
+  const normalizedText = text.toLowerCase().trim().substring(0, 500);
+  const cacheKey = normalizedText;
+
+  // Verificar cache
+  if (FEATURES.CACHE_EMBEDDINGS) {
+    const cached = embeddingCache.get(cacheKey);
+    if (cached) {
+      const ageHours = (Date.now() - cached.timestamp) / (1000 * 60 * 60);
+      if (ageHours < FEATURES.EMBEDDING_CACHE_TTL_HOURS) {
+        return cached.embedding;
+      }
+      embeddingCache.delete(cacheKey);
+    }
+  }
+
+  // Generar embedding
+  const response = await openai.embeddings.create({
+    model: FEATURES.EMBEDDING_MODEL,
+    input: text,
+  });
+
+  const embedding = response.data[0].embedding;
+
+  // Guardar en cache
+  if (FEATURES.CACHE_EMBEDDINGS) {
+    embeddingCache.set(cacheKey, {
+      embedding,
+      timestamp: Date.now(),
+    });
+
+    // Limpiar cache si es muy grande
+    if (embeddingCache.size > 1000) {
+      const oldestKey = embeddingCache.keys().next().value;
+      embeddingCache.delete(oldestKey);
+    }
+  }
+
+  return embedding;
+}
+
+/**
+ * Generar embeddings para múltiples textos (batch)
+ */
+export async function generateEmbeddingsBatch(texts: string[]): Promise<number[][]> {
+  // OpenAI permite hasta 2048 inputs por request
+  const batchSize = 100;
+  const allEmbeddings: number[][] = [];
+
+  for (let i = 0; i < texts.length; i += batchSize) {
+    const batch = texts.slice(i, i + batchSize);
+
+    const response = await openai.embeddings.create({
+      model: FEATURES.EMBEDDING_MODEL,
+      input: batch,
+    });
+
+    const embeddings = response.data.map(d => d.embedding);
+    allEmbeddings.push(...embeddings);
+
+    // Pequeña pausa para no saturar la API
+    if (i + batchSize < texts.length) {
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  }
+
+  return allEmbeddings;
+}
+
+/**
+ * Estimar costo de embeddings
+ */
+export function estimateEmbeddingCost(textCount: number, avgTokensPerText: number = 200): number {
+  // text-embedding-3-small: $0.00002 / 1K tokens
+  const totalTokens = textCount * avgTokensPerText;
+  return (totalTokens / 1000) * 0.00002;
+}
+
+export const embeddingService = {
+  generate: generateEmbedding,
+  generateBatch: generateEmbeddingsBatch,
+  estimateCost: estimateEmbeddingCost,
+};
+```
+
+---
+
+### TAREA 6: CREAR SERVICIO RAG PRINCIPAL
+
+Crear `server/services/rag/rag-service.ts`:
+
+```typescript
+// server/services/rag/rag-service.ts
+
+import { embeddingService } from './embeddings';
+import { qdrantService } from './qdrant-client';
+import { FEATURES } from '../../config/features';
+
+interface RAGContext {
+  content: string;
+  source: string;
+  page?: number;
+  score: number;
+}
+
+interface RAGResult {
+  contexts: RAGContext[];
+  augmentedPrompt: string;
+  totalChunks: number;
+  avgScore: number;
+}
+
+/**
+ * Buscar contexto relevante para una pregunta
+ */
+export async function retrieveContext(query: string): Promise<RAGResult> {
+  if (!FEATURES.USE_RAG) {
+    return {
+      contexts: [],
+      augmentedPrompt: '',
+      totalChunks: 0,
+      avgScore: 0,
+    };
+  }
+
+  try {
+    // 1. Generar embedding de la pregunta
+    const queryEmbedding = await embeddingService.generate(query);
+
+    // 2. Buscar chunks similares en Qdrant
+    const results = await qdrantService.searchSimilar(
+      queryEmbedding,
+      FEATURES.RAG_TOP_K,
+      FEATURES.RAG_MIN_SCORE
+    );
+
+    if (results.length === 0) {
+      return {
+        contexts: [],
+        augmentedPrompt: '',
+        totalChunks: 0,
+        avgScore: 0,
+      };
+    }
+
+    // 3. Formatear contextos
+    const contexts: RAGContext[] = results.map(r => ({
+      content: r.content,
+      source: r.metadata.source || 'Documento AIRpipe',
+      page: r.metadata.page,
+      score: r.score,
+    }));
+
+    // 4. Construir prompt aumentado
+    const contextText = contexts
+      .map((ctx, i) => {
+        const pageInfo = ctx.page ? ` (página ${ctx.page})` : '';
+        return `[Fuente ${i + 1}: ${ctx.source}${pageInfo}]\n${ctx.content}`;
+      })
+      .join('\n\n---\n\n');
+
+    const augmentedPrompt = `
+CONTEXTO DE DOCUMENTACIÓN AIRPIPE:
+════════════════════════════════════════
+
+${contextText}
+
+════════════════════════════════════════
+INSTRUCCIONES:
+- Usa la información del contexto anterior para responder
+- Si la información está en el contexto, cítala con la fuente
+- Si no encuentras la respuesta en el contexto, indícalo claramente
+- Sé preciso y técnico
+════════════════════════════════════════
+`;
+
+    const avgScore = contexts.reduce((sum, c) => sum + c.score, 0) / contexts.length;
+
+    return {
+      contexts,
+      augmentedPrompt,
+      totalChunks: contexts.length,
+      avgScore: Math.round(avgScore * 100) / 100,
+    };
+  } catch (error) {
+    console.error('Error en RAG:', error);
+    return {
+      contexts: [],
+      augmentedPrompt: '',
+      totalChunks: 0,
+      avgScore: 0,
+    };
+  }
+}
+
+/**
+ * Determinar si una pregunta necesita RAG
+ */
+export function needsRAG(message: string): boolean {
+  const ragIndicators = [
+    // Preguntas técnicas
+    'especificación', 'especificaciones', 'specs',
+    'certificación', 'certificado', 'iso',
+    'instalación', 'instalar', 'montaje',
+    'torque', 'apriete', 'presión máxima',
+    'temperatura', 'material', 'aluminio',
+    'garantía', 'manual', 'catálogo',
+    'dimensiones', 'medidas', 'peso',
+    'norma', 'estándar', 'cumple',
+    'cómo se', 'cuál es el', 'qué dice',
+    'según', 'documentación', 'ficha técnica',
+    // Productos específicos
+    'dn20', 'dn25', 'dn40', 'dn50', 'dn63', 'dn80', 'dn100', 'dn150', 'dn200',
+    'conector', 'codo', 'tee', 'válvula', 'quick drop',
+    'sku', 'código', 'referencia',
+  ];
+
+  const messageLower = message.toLowerCase();
+  return ragIndicators.some(indicator => messageLower.includes(indicator));
+}
+
+/**
+ * Formatear respuesta con citas
+ */
+export function formatResponseWithCitations(
+  response: string,
+  contexts: RAGContext[]
+): string {
+  if (contexts.length === 0) return response;
+
+  const citations = contexts
+    .map((ctx, i) => {
+      const pageInfo = ctx.page ? `, pág. ${ctx.page}` : '';
+      return `[${i + 1}] ${ctx.source}${pageInfo} (relevancia: ${Math.round(ctx.score * 100)}%)`;
+    })
+    .join('\n');
+
+  return `${response}\n\n📚 **Fuentes consultadas:**\n${citations}`;
+}
+
+export const ragService = {
+  retrieveContext,
+  needsRAG,
+  formatResponseWithCitations,
+};
+```
+
+---
+
+### TAREA 7: CREAR SCRIPT DE INDEXACIÓN
+
+Crear `server/scripts/index-documents.ts`:
+
+```typescript
+// server/scripts/index-documents.ts
+
+import * as fs from 'fs';
+import * as path from 'path';
+import pdfParse from 'pdf-parse';
+import { embeddingService } from '../services/rag/embeddings';
+import { qdrantService } from '../services/rag/qdrant-client';
+import { v4 as uuidv4 } from 'uuid';
+
+interface DocumentChunk {
+  id: string;
+  content: string;
+  metadata: {
+    source: string;
+    page?: number;
+    section?: string;
+    chunk_index: number;
+  };
+}
+
+/**
+ * Dividir texto en chunks
+ */
+function chunkText(text: string, chunkSize: number = 500, overlap: number = 50): string[] {
+  const chunks: string[] = [];
+  const sentences = text.split(/(?<=[.!?])\s+/);
+
+  let currentChunk = '';
+
+  for (const sentence of sentences) {
+    if ((currentChunk + sentence).length > chunkSize && currentChunk.length > 0) {
+      chunks.push(currentChunk.trim());
+      // Overlap: mantener las últimas palabras
+      const words = currentChunk.split(' ');
+      currentChunk = words.slice(-Math.floor(overlap / 5)).join(' ') + ' ' + sentence;
+    } else {
+      currentChunk += ' ' + sentence;
+    }
+  }
+
+  if (currentChunk.trim().length > 0) {
+    chunks.push(currentChunk.trim());
+  }
+
+  return chunks;
+}
+
+/**
+ * Procesar un archivo PDF
+ */
+async function processPDF(filePath: string): Promise<DocumentChunk[]> {
+  const fileName = path.basename(filePath, '.pdf');
+  const dataBuffer = fs.readFileSync(filePath);
+  const pdfData = await pdfParse(dataBuffer);
+
+  console.log(`📄 Procesando: ${fileName} (${pdfData.numpages} páginas)`);
+
+  // Dividir por páginas y luego en chunks
+  const chunks: DocumentChunk[] = [];
+  const pages = pdfData.text.split(/\f/); // Form feed separa páginas
+
+  for (let pageNum = 0; pageNum < pages.length; pageNum++) {
+    const pageText = pages[pageNum].trim();
+    if (pageText.length < 50) continue; // Ignorar páginas vacías
+
+    const pageChunks = chunkText(pageText, 500, 50);
+
+    for (let i = 0; i < pageChunks.length; i++) {
+      chunks.push({
+        id: uuidv4(),
+        content: pageChunks[i],
+        metadata: {
+          source: fileName,
+          page: pageNum + 1,
+          chunk_index: i,
+        },
+      });
+    }
+  }
+
+  console.log(`   → ${chunks.length} chunks generados`);
+  return chunks;
+}
+
+/**
+ * Procesar archivo JSON (para datos estructurados)
+ */
+async function processJSON(filePath: string): Promise<DocumentChunk[]> {
+  const fileName = path.basename(filePath, '.json');
+  const content = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+
+  const chunks: DocumentChunk[] = [];
+
+  // Asumir estructura de sections
+  if (content.sections) {
+    for (const section of content.sections) {
+      chunks.push({
+        id: uuidv4(),
+        content: `${section.title}\n\n${section.content}`,
+        metadata: {
+          source: fileName,
+          section: section.id,
+          chunk_index: chunks.length,
+        },
+      });
+    }
+  }
+
+  return chunks;
+}
+
+/**
+ * Indexar todos los documentos
+ */
+async function indexAllDocuments(docsPath: string): Promise<void> {
+  console.log('🚀 Iniciando indexación de documentos...\n');
+
+  // 1. Verificar conexión con Qdrant
+  const connected = await qdrantService.checkConnection();
+  if (!connected) {
+    throw new Error('No se puede conectar a Qdrant');
+  }
+
+  // 2. Asegurar que la colección existe
+  await qdrantService.ensureCollection();
+
+  // 3. Obtener lista de archivos
+  const files = fs.readdirSync(docsPath);
+  const pdfFiles = files.filter(f => f.endsWith('.pdf'));
+  const jsonFiles = files.filter(f => f.endsWith('.json'));
+
+  console.log(`📁 Encontrados: ${pdfFiles.length} PDFs, ${jsonFiles.length} JSONs\n`);
+
+  // 4. Procesar todos los documentos
+  let allChunks: DocumentChunk[] = [];
+
+  for (const file of pdfFiles) {
+    const chunks = await processPDF(path.join(docsPath, file));
+    allChunks = allChunks.concat(chunks);
+  }
+
+  for (const file of jsonFiles) {
+    const chunks = await processJSON(path.join(docsPath, file));
+    allChunks = allChunks.concat(chunks);
+  }
+
+  console.log(`\n📊 Total chunks a indexar: ${allChunks.length}`);
+
+  // 5. Estimar costo
+  const estimatedCost = embeddingService.estimateCost(allChunks.length, 200);
+  console.log(`💰 Costo estimado de embeddings: $${estimatedCost.toFixed(4)}`);
+
+  // 6. Generar embeddings en batch
+  console.log('\n🔄 Generando embeddings...');
+  const contents = allChunks.map(c => c.content);
+  const embeddings = await embeddingService.generateBatch(contents);
+
+  // 7. Preparar documentos para Qdrant
+  const documents = allChunks.map((chunk, i) => ({
+    id: chunk.id,
+    embedding: embeddings[i],
+    content: chunk.content,
+    metadata: chunk.metadata,
+  }));
+
+  // 8. Insertar en Qdrant (en batches de 100)
+  console.log('\n📤 Insertando en Qdrant...');
+  const batchSize = 100;
+  for (let i = 0; i < documents.length; i += batchSize) {
+    const batch = documents.slice(i, i + batchSize);
+    await qdrantService.upsertDocuments(batch);
+    console.log(`   → ${Math.min(i + batchSize, documents.length)}/${documents.length}`);
+  }
+
+  // 9. Verificar
+  const stats = await qdrantService.getCollectionStats();
+  console.log(`\n✅ Indexación completada!`);
+  console.log(`   → Vectores en Qdrant: ${stats.vectorCount}`);
+}
+
+// Ejecutar si es el script principal
+const docsPath = process.argv[2] || './server/data/documents';
+
+indexAllDocuments(docsPath)
+  .then(() => {
+    console.log('\n🎉 Proceso finalizado exitosamente');
+    process.exit(0);
+  })
+  .catch(error => {
+    console.error('\n❌ Error:', error);
+    process.exit(1);
+  });
+```
+
+---
+
+### TAREA 8: INTEGRAR RAG CON EL CHAT
+
+Modificar `server/services/llm/chat.ts`:
+
+```typescript
+// server/services/llm/chat.ts - AGREGAR INTEGRACIÓN RAG
+
+import { ragService } from '../rag/rag-service';
+import { FEATURES } from '../../config/features';
+
+// ... código existente ...
+
+export async function chat(request: ChatRequest): Promise<ChatResponse> {
+  const { message, userId } = request;
+  let { conversationId } = request;
+
+  // ... validaciones existentes ...
+
+  // ═══════════════════════════════════════════════════════════════
+  // NUEVO: Verificar si necesita RAG
+  // ═══════════════════════════════════════════════════════════════
+  let ragContext = '';
+  let ragSources: any[] = [];
+
+  if (FEATURES.USE_RAG && ragService.needsRAG(message)) {
+    console.log('🔍 Activando RAG para esta consulta...');
+
+    const ragResult = await ragService.retrieveContext(message);
+
+    if (ragResult.totalChunks > 0) {
+      ragContext = ragResult.augmentedPrompt;
+      ragSources = ragResult.contexts;
+      console.log(`   → ${ragResult.totalChunks} chunks encontrados (score promedio: ${ragResult.avgScore})`);
+    }
+  }
+
+  // ... obtener historial existente ...
+
+  // ═══════════════════════════════════════════════════════════════
+  // MODIFICAR: Construir mensajes con contexto RAG
+  // ═══════════════════════════════════════════════════════════════
+  const systemPromptWithRAG = ragContext
+    ? `${SYSTEM_PROMPT}\n\n${ragContext}`
+    : SYSTEM_PROMPT;
+
+  try {
+    const response = await openai.chat.completions.create({
+      model: LLM_CONFIG.model,
+      messages: [
+        { role: 'system', content: systemPromptWithRAG },
+        ...history.map(m => ({ role: m.role as any, content: m.content })),
+        { role: 'user', content: message }
+      ],
+      tools: TOOLS,
+      tool_choice: 'auto',
+      max_tokens: LLM_CONFIG.maxTokens,
+      temperature: LLM_CONFIG.temperature
+    });
+
+    // ... resto del procesamiento ...
+
+    // ═══════════════════════════════════════════════════════════════
+    // NUEVO: Agregar citas si se usó RAG
+    // ═══════════════════════════════════════════════════════════════
+    if (ragSources.length > 0) {
+      finalContent = ragService.formatResponseWithCitations(finalContent, ragSources);
+    }
+
+    // ... guardar y retornar respuesta ...
+
+    return {
+      message: finalContent,
+      conversationId,
+      toolResults: toolResults.length > 0 ? toolResults : undefined,
+      ragUsed: ragSources.length > 0,
+      ragSources: ragSources.length > 0 ? ragSources.map(s => s.source) : undefined,
+      usage: { inputTokens, outputTokens, cached: false },
+      warnings: inputValidation.warnings
+    };
+
+  } catch (error) {
+    // ... manejo de errores ...
+  }
+}
+```
+
+---
+
+### TAREA 9: CREAR ENDPOINT PARA INDEXACIÓN
+
+Agregar a `server/routes/assistant.ts`:
+
+```typescript
+// server/routes/assistant.ts - AGREGAR endpoints de RAG
+
+import { qdrantService } from '../services/rag/qdrant-client';
+import { ragService } from '../services/rag/rag-service';
+
+/**
+ * GET /api/assistant/rag/status
+ * Estado de la conexión RAG
+ */
+router.get('/rag/status', async (req, res) => {
+  try {
+    const connected = await qdrantService.checkConnection();
+
+    if (!connected) {
+      return res.json({
+        success: true,
+        status: 'disconnected',
+        message: 'No se puede conectar a Qdrant'
+      });
+    }
+
+    const stats = await qdrantService.getCollectionStats();
+
+    res.json({
+      success: true,
+      status: 'connected',
+      collection: QDRANT_CONFIG.collectionName,
+      vectorCount: stats.vectorCount,
+      ragEnabled: FEATURES.USE_RAG
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      error: 'Error verificando estado de RAG'
+    });
+  }
+});
+
+/**
+ * POST /api/assistant/rag/search
+ * Búsqueda directa en RAG (para testing)
+ */
+router.post('/rag/search', async (req, res) => {
+  try {
+    const { query } = req.body;
+
+    if (!query) {
+      return res.status(400).json({
+        success: false,
+        error: 'Se requiere query'
+      });
+    }
+
+    const result = await ragService.retrieveContext(query);
+
+    res.json({
+      success: true,
+      query,
+      totalChunks: result.totalChunks,
+      avgScore: result.avgScore,
+      contexts: result.contexts
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      error: 'Error en búsqueda RAG'
+    });
+  }
+});
+```
+
+---
+
+### TAREA 10: PREPARAR DOCUMENTOS PARA INDEXAR
+
+Crear estructura de carpeta:
+
+```bash
+mkdir -p server/data/documents
+```
+
+Colocar los PDFs en esa carpeta:
+- `AIRpipe_Master_Catalog.pdf`
+- `AIRpipe_SPECS_2018.pdf`
+- `ISO_8573_Certificate.pdf`
+- `Installation_Guidelines.pdf`
+
+También crear JSONs estructurados (opcional pero recomendado):
+
+```json
+// server/data/documents/technical_specs.json
+{
+  "version": "1.0",
+  "sections": [
+    {
+      "id": "pressure-ratings",
+      "title": "Presiones de Trabajo AIRpipe",
+      "content": "Presión máxima de trabajo por diámetro: DN20-DN40: 300 PSI (20.7 bar). DN50-DN150: 232 PSI (16 bar). DN200: 188 PSI (13 bar). Factor de seguridad: 4:1 sobre presión de prueba."
+    },
+    {
+      "id": "torque-values",
+      "title": "Valores de Torque de Apriete",
+      "content": "Torque recomendado para conectores: DN20: 10-12 Nm. DN25: 12-15 Nm. DN40: 18-22 Nm. DN50: 22-26 Nm. DN63: 24-28 Nm. DN80: 25-30 Nm. DN100: 35-40 Nm. DN150: 45-50 Nm. DN200: 55-60 Nm. Usar siempre llave dinamométrica."
+    },
+    {
+      "id": "temperature-range",
+      "title": "Rango de Temperatura",
+      "content": "Temperatura de operación: -20°C a +80°C (-4°F a +176°F). No exponer a temperaturas mayores. Para aplicaciones con vapor o temperaturas extremas, consultar con soporte técnico."
+    },
+    {
+      "id": "material-specs",
+      "title": "Especificaciones del Material",
+      "content": "Material: Aluminio marino extruido 6063-T5. Acabado interior: Superficie pulida con rugosidad <0.001mm. Resistencia a la corrosión: Excelente, no se oxida con aire comprimido. Peso: 60% más ligero que acero equivalente."
+    },
+    {
+      "id": "certifications",
+      "title": "Certificaciones",
+      "content": "ISO 8573-1 Clase 1.1.1 (máxima pureza de aire). ISO 9001:2015 Sistema de Gestión de Calidad. FDA compliant para industria alimenticia. Marcado CE para mercado europeo. Garantía: 10 años contra defectos de fabricación."
+    }
+  ]
+}
+```
+
+---
+
+### TAREA 11: EJECUTAR INDEXACIÓN
+
+Después de colocar los documentos:
+
+```bash
+# Desde el directorio del proyecto
+npx ts-node server/scripts/index-documents.ts ./server/data/documents
+```
+
+O agregar script a package.json:
+
+```json
+{
+  "scripts": {
+    "index-docs": "ts-node server/scripts/index-documents.ts ./server/data/documents"
+  }
+}
+```
+
+---
+
+## VERIFICACIÓN FINAL
+
+### 1. Verificar Qdrant
+
+```bash
+curl http://tu-vps:6333/collections/airpipe_docs
+```
+
+Debe mostrar información de la colección con vectores.
+
+### 2. Verificar endpoint de estado
+
+```bash
+curl http://localhost:5000/api/assistant/rag/status
+```
+
+Respuesta esperada:
+```json
+{
+  "success": true,
+  "status": "connected",
+  "collection": "airpipe_docs",
+  "vectorCount": 125,
+  "ragEnabled": true
+}
+```
+
+### 3. Probar búsqueda RAG
+
+```bash
+curl -X POST http://localhost:5000/api/assistant/rag/search \
+  -H "Content-Type: application/json" \
+  -d '{"query": "cuál es el torque para DN80"}'
+```
+
+### 4. Probar en el chat
+
+Mensaje: "¿Cuál es el torque de apriete recomendado para DN80?"
+
+Respuesta esperada:
+```
+El torque de apriete recomendado para DN80 es de 25-30 Nm.
+Se recomienda usar siempre llave dinamométrica para asegurar
+el apriete correcto.
+
+📚 Fuentes consultadas:
+[1] technical_specs, sección torque-values (relevancia: 94%)
+[2] Installation_Guidelines, pág. 12 (relevancia: 87%)
+```
+
+---
+
+## RESUMEN DE ARCHIVOS CREADOS
+
+```
+server/
+├── config/
+│   └── features.ts              # Actualizado con flags RAG
+├── services/
+│   └── rag/
+│       ├── qdrant-client.ts     # Cliente Qdrant
+│       ├── embeddings.ts        # Servicio de embeddings
+│       └── rag-service.ts       # Servicio RAG principal
+├── scripts/
+│   └── index-documents.ts       # Script de indexación
+├── data/
+│   └── documents/               # PDFs y JSONs a indexar
+│       ├── AIRpipe_Master_Catalog.pdf
+│       ├── technical_specs.json
+│       └── ...
+└── routes/
+    └── assistant.ts             # Actualizado con endpoints RAG
+```
+
+---
+
+## PRÓXIMA FASE
+
+**Fase 4: Enterprise**
+- PWA con modo offline
+- Sizing offline (sin conexión)
+- Analytics avanzados
+- Dashboard de métricas

@@ -1,0 +1,207 @@
+# Fix: Servicio de Envío de Emails - Usar Resend Correctamente
+
+## Problema Actual
+El servicio de envío de emails en campañas está buscando un "Token de Replit" en lugar de usar la API de Resend correctamente. Error en producción:
+
+```
+[CAMPAIGNS] Error enviando prueba: Error: Token de Replit no encontrado
+```
+
+## Requerimiento
+Corregir el servicio de envío de emails para que use **Resend** directamente con las variables de entorno estándar, sin dependencias de Replit.
+
+## Variables de Entorno Requeridas
+```env
+RESEND_API_KEY=re_xxxxxxxxxxxxx
+RESEND_FROM_EMAIL=noreply@proairpipe.mx
+```
+
+## Implementación Correcta
+
+### 1. Servicio de Email (`server/services/email-sender.ts`)
+
+```typescript
+import { Resend } from 'resend';
+
+// Inicializar Resend con API key
+const getResendClient = () => {
+  const apiKey = process.env.RESEND_API_KEY;
+  if (!apiKey) {
+    throw new Error('RESEND_API_KEY no está configurada');
+  }
+  return new Resend(apiKey);
+};
+
+const getFromEmail = () => {
+  return process.env.RESEND_FROM_EMAIL || 'onboarding@resend.dev';
+};
+
+interface SendEmailParams {
+  to: string | string[];
+  subject: string;
+  html: string;
+  replyTo?: string;
+}
+
+export async function sendEmail({ to, subject, html, replyTo }: SendEmailParams) {
+  const resend = getResendClient();
+  const fromEmail = getFromEmail();
+
+  try {
+    const result = await resend.emails.send({
+      from: fromEmail,
+      to: Array.isArray(to) ? to : [to],
+      subject,
+      html,
+      replyTo,
+    });
+
+    if (result.error) {
+      console.error('[EMAIL] Error de Resend:', result.error);
+      throw new Error(result.error.message);
+    }
+
+    console.log('[EMAIL] Enviado exitosamente:', result.data?.id);
+    return { success: true, id: result.data?.id };
+  } catch (error) {
+    console.error('[EMAIL] Error enviando:', error);
+    throw error;
+  }
+}
+
+// Envío de prueba
+export async function sendTestEmail(to: string, subject: string, html: string) {
+  return sendEmail({
+    to,
+    subject: `[PRUEBA] ${subject}`,
+    html,
+  });
+}
+
+// Envío masivo con rate limiting
+export async function sendBulkEmails(
+  recipients: Array<{ email: string; name?: string }>,
+  subject: string,
+  html: string,
+  options?: { delayMs?: number; batchSize?: number }
+) {
+  const { delayMs = 100, batchSize = 10 } = options || {};
+  const results: Array<{ email: string; success: boolean; error?: string }> = [];
+
+  for (let i = 0; i < recipients.length; i += batchSize) {
+    const batch = recipients.slice(i, i + batchSize);
+
+    const batchResults = await Promise.allSettled(
+      batch.map(async (recipient) => {
+        try {
+          await sendEmail({
+            to: recipient.email,
+            subject,
+            html: html.replace(/\{\{nombre\}\}/g, recipient.name || 'Cliente'),
+          });
+          return { email: recipient.email, success: true };
+        } catch (error) {
+          return {
+            email: recipient.email,
+            success: false,
+            error: error instanceof Error ? error.message : 'Error desconocido'
+          };
+        }
+      })
+    );
+
+    results.push(
+      ...batchResults.map((r, idx) =>
+        r.status === 'fulfilled'
+          ? r.value
+          : { email: batch[idx].email, success: false, error: 'Promise rejected' }
+      )
+    );
+
+    // Rate limiting entre batches
+    if (i + batchSize < recipients.length) {
+      await new Promise(resolve => setTimeout(resolve, delayMs));
+    }
+  }
+
+  return results;
+}
+```
+
+### 2. Actualizar Rutas de Campañas (`server/routes/campaigns.ts`)
+
+En la ruta de envío de prueba, usar el servicio corregido:
+
+```typescript
+import { sendTestEmail } from '../services/email-sender';
+
+// POST /api/campaigns/:id/test
+router.post('/:id/test', requireAuth, requireRole(['superadmin', 'admin']), async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { email } = req.body;
+
+    if (!email) {
+      return res.status(400).json({ error: 'Email de prueba requerido' });
+    }
+
+    // Obtener campaña
+    const campaign = await db.query.campaigns.findFirst({
+      where: eq(campaigns.id, id),
+    });
+
+    if (!campaign) {
+      return res.status(404).json({ error: 'Campaña no encontrada' });
+    }
+
+    // Generar HTML del email
+    const htmlContent = generateEmailHtml(campaign.content, campaign.subject);
+
+    // Enviar prueba
+    await sendTestEmail(email, campaign.subject, htmlContent);
+
+    res.json({ success: true, message: 'Email de prueba enviado' });
+  } catch (error) {
+    console.error('[CAMPAIGNS] Error enviando prueba:', error);
+    res.status(500).json({
+      error: 'Error al enviar email de prueba',
+      details: error instanceof Error ? error.message : 'Error desconocido'
+    });
+  }
+});
+```
+
+### 3. Verificar package.json
+
+Asegurar que `resend` esté instalado:
+
+```bash
+npm install resend
+```
+
+## Validación
+
+1. **Sin RESEND_API_KEY**: Debe mostrar error claro "RESEND_API_KEY no está configurada"
+2. **Con API key inválida**: Debe mostrar error de Resend (401 o similar)
+3. **Con API key válida**: Debe enviar email correctamente
+
+## NO Hacer
+
+- ❌ NO buscar tokens de Replit
+- ❌ NO usar `process.env.REPL_ID` para detectar entorno
+- ❌ NO hardcodear API keys
+- ❌ NO usar servicios de email alternativos (Nodemailer, etc.)
+
+## Testing
+
+Después de implementar, probar:
+
+```bash
+# En el servidor
+curl -X POST https://proairpipe.mx/api/campaigns/[ID]/test \
+  -H "Content-Type: application/json" \
+  -H "Cookie: [session]" \
+  -d '{"email": "test@example.com"}'
+```
+
+Debe retornar `{"success": true}` y el email debe llegar.

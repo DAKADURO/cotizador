@@ -1,0 +1,841 @@
+Prompt para Replit Agent - CORRECCIÓN URGENTE DE SEGURIDAD + IVA
+
+## PRIORIDAD MÁXIMA: VULNERABILIDADES CRÍTICAS A CORREGIR
+
+La aplicación tiene vulnerabilidades críticas que deben corregirse INMEDIATAMENTE.
+
+---
+
+## 1. CORREGIR AUTENTICACIÓN ROTA (CRÍTICO)
+
+### Problema Actual:
+El endpoint `/api/auth/login` acepta CUALQUIER email y crea cuentas automáticamente sin verificación.
+
+### Solución Requerida:
+
+```typescript
+// server/routes/auth.ts - REEMPLAZAR COMPLETAMENTE
+
+// POST /api/auth/login - Paso 1: Solicitar código de verificación
+async function requestLogin(req, res) {
+  const { email } = req.body;
+
+  // 1. VALIDAR que el email existe en la base de datos
+  const user = await db.users.findUnique({ where: { email } });
+
+  // 2. SI NO EXISTE, RECHAZAR (no crear cuenta automáticamente)
+  if (!user) {
+    return res.status(404).json({
+      error: 'Usuario no encontrado. Contacta a AIRpipe para solicitar acceso.',
+      code: 'USER_NOT_FOUND'
+    });
+  }
+
+  // 3. Verificar que el usuario esté activo
+  if (user.status === 'pending') {
+    return res.status(403).json({
+      error: 'Tu cuenta está pendiente de aprobación.',
+      code: 'PENDING_APPROVAL'
+    });
+  }
+
+  if (user.status === 'inactive' || !user.isActive) {
+    return res.status(403).json({
+      error: 'Tu cuenta está desactivada. Contacta al administrador.',
+      code: 'ACCOUNT_INACTIVE'
+    });
+  }
+
+  if (user.status === 'rejected') {
+    return res.status(403).json({
+      error: 'Tu solicitud fue rechazada.',
+      code: 'ACCOUNT_REJECTED'
+    });
+  }
+
+  // 4. Generar código OTP de 6 dígitos
+  const otpCode = Math.floor(100000 + Math.random() * 900000).toString();
+  const expiresAt = new Date(Date.now() + 10 * 60 * 1000); // 10 minutos
+
+  // 5. Guardar código en base de datos
+  await db.verificationCodes.create({
+    data: {
+      userId: user.id,
+      code: otpCode,
+      type: 'login',
+      expiresAt,
+      used: false,
+      attempts: 0,
+    }
+  });
+
+  // 6. Enviar código por email
+  await sendEmail({
+    to: user.email,
+    subject: 'Tu código de acceso AIRpipe',
+    html: `
+      <h2>Código de Verificación</h2>
+      <p>Tu código de acceso es: <strong style="font-size: 24px;">${otpCode}</strong></p>
+      <p>Este código expira en 10 minutos.</p>
+      <p>Si no solicitaste este código, ignora este mensaje.</p>
+    `
+  });
+
+  // 7. Responder sin revelar si el email existe (seguridad)
+  return res.json({
+    success: true,
+    message: 'Si el email está registrado, recibirás un código de verificación.',
+    requiresOTP: true,
+    email: maskEmail(user.email) // Ej: "j***@empresa.com"
+  });
+}
+
+// POST /api/auth/verify-otp - Paso 2: Verificar código
+async function verifyOTP(req, res) {
+  const { email, code } = req.body;
+
+  // 1. Buscar usuario
+  const user = await db.users.findUnique({ where: { email } });
+  if (!user) {
+    return res.status(400).json({ error: 'Código inválido' });
+  }
+
+  // 2. Buscar código válido
+  const verification = await db.verificationCodes.findFirst({
+    where: {
+      userId: user.id,
+      code,
+      type: 'login',
+      used: false,
+      expiresAt: { gt: new Date() },
+    }
+  });
+
+  if (!verification) {
+    // Incrementar intentos fallidos
+    await db.verificationCodes.updateMany({
+      where: { userId: user.id, used: false, type: 'login' },
+      data: { attempts: { increment: 1 } }
+    });
+
+    return res.status(400).json({ error: 'Código inválido o expirado' });
+  }
+
+  // 3. Verificar máximo de intentos
+  if (verification.attempts >= 3) {
+    return res.status(400).json({
+      error: 'Máximo de intentos alcanzado. Solicita un nuevo código.'
+    });
+  }
+
+  // 4. Marcar código como usado
+  await db.verificationCodes.update({
+    where: { id: verification.id },
+    data: { used: true }
+  });
+
+  // 5. Crear token JWT
+  const token = jwt.sign(
+    {
+      userId: user.id,
+      email: user.email,
+      role: user.role
+    },
+    process.env.JWT_SECRET,
+    { expiresIn: '7d' }
+  );
+
+  // 6. Guardar sesión
+  await db.sessions.create({
+    data: {
+      userId: user.id,
+      token,
+      expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+      ipAddress: req.ip,
+      userAgent: req.headers['user-agent'],
+    }
+  });
+
+  return res.json({
+    success: true,
+    token,
+    user: {
+      id: user.id,
+      email: user.email,
+      companyName: user.companyName,
+      role: user.role,
+    }
+  });
+}
+
+// Función auxiliar
+function maskEmail(email) {
+  const [name, domain] = email.split('@');
+  const masked = name[0] + '***';
+  return `${masked}@${domain}`;
+}
+```
+
+---
+
+## 2. PROTEGER ENDPOINT DE PRODUCTOS (CRÍTICO)
+
+### Problema Actual:
+`/api/products` es accesible públicamente sin autenticación.
+
+### Solución:
+
+```typescript
+// server/middleware/auth.ts
+
+export function requireAuth(req, res, next) {
+  const authHeader = req.headers.authorization;
+
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return res.status(401).json({ error: 'Token de autenticación requerido' });
+  }
+
+  const token = authHeader.substring(7);
+
+  try {
+    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    req.user = decoded;
+    next();
+  } catch (error) {
+    return res.status(401).json({ error: 'Token inválido o expirado' });
+  }
+}
+
+// server/routes/products.ts
+// AGREGAR middleware a TODOS los endpoints de productos
+
+router.get('/api/products', requireAuth, getProducts);
+router.get('/api/products/:id', requireAuth, getProductById);
+```
+
+---
+
+## 3. CREAR TABLA verification_codes
+
+```sql
+-- Agregar a schema.prisma
+
+model VerificationCode {
+  id        String   @id @default(uuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id])
+  code      String
+  type      String   // 'login', 'registration', 'password_reset'
+  expiresAt DateTime
+  used      Boolean  @default(false)
+  attempts  Int      @default(0)
+  createdAt DateTime @default(now())
+
+  @@index([userId, code])
+}
+
+model Session {
+  id        String   @id @default(uuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id])
+  token     String   @unique
+  expiresAt DateTime
+  ipAddress String?
+  userAgent String?
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+  @@index([token])
+}
+```
+
+---
+
+## 4. ACTUALIZAR PANTALLA DE LOGIN
+
+```tsx
+// client/src/pages/Login.tsx
+
+import { useState } from 'react';
+
+export function Login() {
+  const [step, setStep] = useState<'email' | 'otp'>('email');
+  const [email, setEmail] = useState('');
+  const [otp, setOtp] = useState('');
+  const [maskedEmail, setMaskedEmail] = useState('');
+  const [error, setError] = useState('');
+  const [loading, setLoading] = useState(false);
+
+  // Paso 1: Solicitar código
+  async function handleRequestCode(e: React.FormEvent) {
+    e.preventDefault();
+    setLoading(true);
+    setError('');
+
+    try {
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email }),
+      });
+
+      const data = await res.json();
+
+      if (!res.ok) {
+        setError(data.error || 'Error al enviar código');
+        return;
+      }
+
+      setMaskedEmail(data.email);
+      setStep('otp');
+    } catch (err) {
+      setError('Error de conexión');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  // Paso 2: Verificar OTP
+  async function handleVerifyOTP(e: React.FormEvent) {
+    e.preventDefault();
+    setLoading(true);
+    setError('');
+
+    try {
+      const res = await fetch('/api/auth/verify-otp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, code: otp }),
+      });
+
+      const data = await res.json();
+
+      if (!res.ok) {
+        setError(data.error || 'Código inválido');
+        return;
+      }
+
+      // Guardar token y redirigir
+      localStorage.setItem('token', data.token);
+      localStorage.setItem('user', JSON.stringify(data.user));
+      window.location.href = '/dashboard';
+    } catch (err) {
+      setError('Error de conexión');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  return (
+    <div className="min-h-screen flex items-center justify-center bg-gray-900">
+      <div className="bg-gray-800 p-8 rounded-lg shadow-xl w-full max-w-md">
+        <div className="text-center mb-8">
+          <div className="bg-blue-500 w-16 h-16 rounded-lg flex items-center justify-center mx-auto mb-4">
+            <span className="text-white font-bold text-xl">AP</span>
+          </div>
+          <h1 className="text-2xl font-bold text-white">AIRpipe</h1>
+          <p className="text-gray-400">Sistema de Cotizaciones B2B</p>
+        </div>
+
+        {step === 'email' ? (
+          <form onSubmit={handleRequestCode}>
+            <h2 className="text-xl font-semibold text-white mb-2">Iniciar Sesión</h2>
+            <p className="text-gray-400 text-sm mb-6">
+              Ingresa tu correo electrónico para recibir un código de verificación
+            </p>
+
+            <div className="mb-4">
+              <label className="block text-gray-300 text-sm mb-2">
+                Correo electrónico
+              </label>
+              <input
+                type="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="tu@empresa.com"
+                className="w-full px-4 py-3 bg-gray-700 border border-gray-600 rounded-lg text-white"
+                required
+              />
+            </div>
+
+            {error && (
+              <div className="mb-4 p-3 bg-red-500/20 border border-red-500 rounded-lg text-red-400 text-sm">
+                {error}
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={loading}
+              className="w-full bg-blue-500 hover:bg-blue-600 text-white font-semibold py-3 rounded-lg transition"
+            >
+              {loading ? 'Enviando...' : 'Enviar código'}
+            </button>
+          </form>
+        ) : (
+          <form onSubmit={handleVerifyOTP}>
+            <h2 className="text-xl font-semibold text-white mb-2">Verificar Código</h2>
+            <p className="text-gray-400 text-sm mb-6">
+              Enviamos un código de 6 dígitos a <strong>{maskedEmail}</strong>
+            </p>
+
+            <div className="mb-4">
+              <label className="block text-gray-300 text-sm mb-2">
+                Código de verificación
+              </label>
+              <input
+                type="text"
+                value={otp}
+                onChange={(e) => setOtp(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                placeholder="000000"
+                className="w-full px-4 py-3 bg-gray-700 border border-gray-600 rounded-lg text-white text-center text-2xl tracking-widest"
+                maxLength={6}
+                required
+              />
+            </div>
+
+            {error && (
+              <div className="mb-4 p-3 bg-red-500/20 border border-red-500 rounded-lg text-red-400 text-sm">
+                {error}
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={loading || otp.length !== 6}
+              className="w-full bg-blue-500 hover:bg-blue-600 text-white font-semibold py-3 rounded-lg transition disabled:opacity-50"
+            >
+              {loading ? 'Verificando...' : 'Verificar código'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setStep('email')}
+              className="w-full mt-3 text-gray-400 hover:text-white text-sm"
+            >
+              ← Volver a ingresar email
+            </button>
+          </form>
+        )}
+
+        <p className="text-center text-gray-500 text-sm mt-6">
+          ¿No tienes cuenta? Contacta a AIRpipe para convertirte en distribuidor.
+        </p>
+      </div>
+    </div>
+  );
+}
+```
+
+---
+
+## 5. AGREGAR OPCIÓN DE IVA EN COTIZACIONES (16%)
+
+### Actualizar Tabla de Cotizaciones
+
+```sql
+-- Agregar a schema.prisma en modelo Quote
+
+model Quote {
+  id                    String   @id @default(uuid())
+  quoteNumber           String   @unique
+  distributorId         String
+  distributor           User     @relation(fields: [distributorId], references: [id])
+  customerId            String?
+  customer              Customer? @relation(fields: [customerId], references: [id])
+
+  // Datos del cliente (si no está guardado)
+  customerName          String?
+  customerEmail         String?
+  customerPhone         String?
+  customerAddress       String?
+  customerRfc           String?
+
+  // NUEVO: Configuración de IVA
+  includeIva            Boolean  @default(true)    // true = con IVA, false = sin IVA
+  ivaRate               Decimal  @default(16.00)   // Tasa de IVA (16%)
+
+  // Totales
+  subtotalUsd           Decimal
+  ivaAmountUsd          Decimal  @default(0)       // Monto del IVA
+  totalUsd              Decimal                     // Total final (con o sin IVA)
+
+  marginPercent         Decimal?
+  discountPercent       Decimal?
+  notes                 String?
+  validUntil            DateTime
+  status                String   @default("draft")
+
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+
+  items                 QuoteItem[]
+}
+```
+
+### Lógica de Cálculo con IVA
+
+```typescript
+// server/services/quoteService.ts
+
+const IVA_RATE = 0.16; // 16%
+
+interface CreateQuoteInput {
+  distributorId: string;
+  customerId?: string;
+  customerName?: string;
+  customerEmail?: string;
+  customerPhone?: string;
+  customerRfc?: string;
+  includeIva: boolean;      // NUEVO: ¿Incluir IVA?
+  marginPercent: number;
+  items: Array<{
+    productId: string;
+    quantity: number;
+  }>;
+  notes?: string;
+  validDays?: number;
+}
+
+async function createQuote(input: CreateQuoteInput) {
+  const { includeIva, marginPercent, items } = input;
+
+  // 1. Obtener productos y calcular precios
+  let subtotalUsd = 0;
+  const quoteItems = [];
+
+  for (const item of items) {
+    const product = await db.products.findUnique({
+      where: { id: item.productId }
+    });
+
+    if (!product) continue;
+
+    const listPrice = parseFloat(product.listPriceUsd);
+    const costPrice = listPrice * 0.70; // 30% descuento distribuidor
+    const salePrice = costPrice * (1 + marginPercent / 100);
+    const lineTotal = salePrice * item.quantity;
+
+    subtotalUsd += lineTotal;
+
+    quoteItems.push({
+      productId: product.id,
+      itemCode: product.itemCode,
+      description: product.description,
+      quantity: item.quantity,
+      listPriceUsd: listPrice,
+      costPriceUsd: costPrice,
+      salePriceUsd: salePrice,
+      marginPercent: marginPercent,
+      lineTotalUsd: lineTotal,
+    });
+  }
+
+  // 2. Calcular IVA si aplica
+  const ivaAmountUsd = includeIva ? subtotalUsd * IVA_RATE : 0;
+  const totalUsd = subtotalUsd + ivaAmountUsd;
+
+  // 3. Generar número de cotización
+  const quoteNumber = await generateQuoteNumber();
+
+  // 4. Crear cotización
+  const quote = await db.quotes.create({
+    data: {
+      quoteNumber,
+      distributorId: input.distributorId,
+      customerId: input.customerId,
+      customerName: input.customerName,
+      customerEmail: input.customerEmail,
+      customerPhone: input.customerPhone,
+      customerRfc: input.customerRfc,
+      includeIva,
+      ivaRate: IVA_RATE * 100, // Guardar como 16.00
+      subtotalUsd,
+      ivaAmountUsd,
+      totalUsd,
+      marginPercent,
+      validUntil: new Date(Date.now() + (input.validDays || 30) * 24 * 60 * 60 * 1000),
+      status: 'draft',
+      notes: input.notes,
+      items: {
+        create: quoteItems
+      }
+    },
+    include: { items: true }
+  });
+
+  return quote;
+}
+```
+
+### Actualizar Formulario de Cotización
+
+```tsx
+// client/src/components/QuoteForm.tsx
+
+function QuoteForm() {
+  const [includeIva, setIncludeIva] = useState(true);
+  const [marginPercent, setMarginPercent] = useState(30);
+  const [items, setItems] = useState([]);
+
+  // Calcular totales en tiempo real
+  const subtotal = items.reduce((sum, item) => {
+    const costPrice = item.listPriceUsd * 0.70;
+    const salePrice = costPrice * (1 + marginPercent / 100);
+    return sum + (salePrice * item.quantity);
+  }, 0);
+
+  const ivaAmount = includeIva ? subtotal * 0.16 : 0;
+  const total = subtotal + ivaAmount;
+
+  return (
+    <form>
+      {/* ... otros campos ... */}
+
+      {/* SELECTOR DE IVA */}
+      <div className="bg-gray-800 p-4 rounded-lg mb-6">
+        <h3 className="text-white font-semibold mb-3">Configuración de IVA</h3>
+
+        <div className="flex gap-4">
+          <label className="flex items-center cursor-pointer">
+            <input
+              type="radio"
+              name="iva"
+              checked={includeIva}
+              onChange={() => setIncludeIva(true)}
+              className="mr-2"
+            />
+            <span className="text-white">Con IVA (16%)</span>
+          </label>
+
+          <label className="flex items-center cursor-pointer">
+            <input
+              type="radio"
+              name="iva"
+              checked={!includeIva}
+              onChange={() => setIncludeIva(false)}
+              className="mr-2"
+            />
+            <span className="text-white">Sin IVA</span>
+          </label>
+        </div>
+
+        <p className="text-gray-400 text-sm mt-2">
+          {includeIva
+            ? 'El precio final incluirá 16% de IVA'
+            : 'El precio final NO incluirá IVA'}
+        </p>
+      </div>
+
+      {/* RESUMEN DE TOTALES */}
+      <div className="bg-gray-800 p-4 rounded-lg">
+        <h3 className="text-white font-semibold mb-3">Resumen</h3>
+
+        <div className="space-y-2 text-sm">
+          <div className="flex justify-between text-gray-300">
+            <span>Subtotal:</span>
+            <span>${subtotal.toFixed(2)} USD</span>
+          </div>
+
+          {includeIva && (
+            <div className="flex justify-between text-gray-300">
+              <span>IVA (16%):</span>
+              <span>${ivaAmount.toFixed(2)} USD</span>
+            </div>
+          )}
+
+          <div className="flex justify-between text-white text-lg font-bold border-t border-gray-600 pt-2 mt-2">
+            <span>Total:</span>
+            <span>${total.toFixed(2)} USD</span>
+          </div>
+        </div>
+      </div>
+
+      {/* ... botones ... */}
+    </form>
+  );
+}
+```
+
+### Actualizar PDF de Cotización
+
+```tsx
+// Agregar al template de PDF
+
+// En la sección de totales del PDF:
+<View style={styles.totalsSection}>
+  <View style={styles.totalRow}>
+    <Text>Subtotal:</Text>
+    <Text>${quote.subtotalUsd.toFixed(2)} USD</Text>
+  </View>
+
+  {quote.includeIva && (
+    <View style={styles.totalRow}>
+      <Text>IVA ({quote.ivaRate}%):</Text>
+      <Text>${quote.ivaAmountUsd.toFixed(2)} USD</Text>
+    </View>
+  )}
+
+  <View style={[styles.totalRow, styles.grandTotal]}>
+    <Text style={styles.bold}>TOTAL:</Text>
+    <Text style={styles.bold}>${quote.totalUsd.toFixed(2)} USD</Text>
+  </View>
+
+  {!quote.includeIva && (
+    <Text style={styles.noIvaNote}>
+      * Precios no incluyen IVA
+    </Text>
+  )}
+</View>
+```
+
+---
+
+## 6. SANITIZAR INPUTS (SQL Injection / XSS)
+
+```typescript
+// server/middleware/sanitize.ts
+import xss from 'xss';
+
+export function sanitizeInput(req, res, next) {
+  // Sanitizar query params
+  for (const key in req.query) {
+    if (typeof req.query[key] === 'string') {
+      req.query[key] = xss(req.query[key]);
+    }
+  }
+
+  // Sanitizar body
+  if (req.body && typeof req.body === 'object') {
+    sanitizeObject(req.body);
+  }
+
+  next();
+}
+
+function sanitizeObject(obj) {
+  for (const key in obj) {
+    if (typeof obj[key] === 'string') {
+      obj[key] = xss(obj[key]);
+    } else if (typeof obj[key] === 'object' && obj[key] !== null) {
+      sanitizeObject(obj[key]);
+    }
+  }
+}
+
+// Usar en app.ts
+import { sanitizeInput } from './middleware/sanitize';
+app.use(sanitizeInput);
+```
+
+---
+
+## 7. AGREGAR RATE LIMITING
+
+```typescript
+// server/middleware/rateLimit.ts
+import rateLimit from 'express-rate-limit';
+
+// Limitar login a 5 intentos por minuto
+export const loginLimiter = rateLimit({
+  windowMs: 60 * 1000, // 1 minuto
+  max: 5,
+  message: { error: 'Demasiados intentos. Espera 1 minuto.' }
+});
+
+// Limitar API general a 100 requests por minuto
+export const apiLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 100,
+  message: { error: 'Límite de requests excedido.' }
+});
+
+// Usar en routes
+router.post('/api/auth/login', loginLimiter, requestLogin);
+router.post('/api/auth/verify-otp', loginLimiter, verifyOTP);
+app.use('/api', apiLimiter);
+```
+
+---
+
+## 8. CONFIGURAR ENVÍO DE EMAIL
+
+```typescript
+// server/lib/email.ts
+import { Resend } from 'resend';
+
+const resend = new Resend(process.env.RESEND_API_KEY);
+
+export async function sendEmail({ to, subject, html }) {
+  try {
+    await resend.emails.send({
+      from: 'AIRpipe <noreply@airpipe.com.mx>',
+      to,
+      subject,
+      html,
+    });
+    return { success: true };
+  } catch (error) {
+    console.error('Error enviando email:', error);
+    throw error;
+  }
+}
+```
+
+### Variables de Entorno Requeridas:
+
+```env
+# Agregar a .env
+JWT_SECRET=tu-secreto-muy-largo-y-seguro-minimo-32-caracteres
+RESEND_API_KEY=re_xxxxxxxxxxxx
+
+# IVA
+IVA_RATE=16
+```
+
+---
+
+## ORDEN DE IMPLEMENTACIÓN
+
+1. **INMEDIATO**: Crear tablas VerificationCode y Session
+2. **INMEDIATO**: Reemplazar endpoint de login con verificación OTP
+3. **INMEDIATO**: Agregar middleware de autenticación a /api/products
+4. **URGENTE**: Instalar y configurar sanitización de inputs
+5. **URGENTE**: Agregar rate limiting
+6. **IMPORTANTE**: Actualizar formulario y lógica de cotizaciones con IVA
+7. **IMPORTANTE**: Actualizar PDF de cotización con IVA
+
+---
+
+## SEED: CREAR USUARIO DE PRUEBA
+
+```typescript
+// prisma/seed.ts
+
+// Crear usuario de prueba (SOLO para desarrollo)
+await prisma.user.upsert({
+  where: { email: 'jesus@airpipe.com.mx' },
+  update: {},
+  create: {
+    email: 'jesus@airpipe.com.mx',
+    phone: '+521234567890',
+    companyName: 'AIRpipe',
+    contactName: 'Jesus',
+    role: 'superadmin',
+    status: 'active',
+    isActive: true,
+  },
+});
+
+console.log('Usuario SuperAdmin creado: jesus@airpipe.com.mx');
+```
+
+---
+
+## NOTAS IMPORTANTES
+
+- **NUNCA** crear cuentas automáticamente en el login
+- **SIEMPRE** verificar que el usuario exista antes de enviar OTP
+- **SIEMPRE** requerir autenticación para ver productos
+- El IVA del 16% debe mostrarse claramente en la cotización
+- Los PDFs deben indicar si incluyen IVA o no

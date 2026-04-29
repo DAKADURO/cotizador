@@ -1,0 +1,127 @@
+PROBLEMA CRÍTICO: La función deleteDistributor en server/storage.ts NO elimina todos los registros relacionados antes de eliminar el usuario. Solo el primer usuario se puede eliminar, los siguientes fallan con error de foreign key.
+
+SOLUCIÓN COMPLETA:
+
+1. Primero, busca el archivo server/storage.ts y encuentra la función deleteDistributor
+
+2. Reemplaza TODA la función deleteDistributor con este código:
+
+async deleteDistributor(id: string): Promise<void> {
+  try {
+    await db.transaction(async (tx) => {
+      console.log(`[DELETE USER] Iniciando eliminación de usuario ${id}`);
+      
+      // ===== PASO 1: Eliminar registros de tablas sin dependencias =====
+      
+      // Eliminar audit_logs
+      const deletedAuditLogs = await tx.delete(auditLogs).where(eq(auditLogs.userId, id));
+      console.log(`[DELETE USER] audit_logs eliminados`);
+      
+      // Eliminar sesiones
+      await tx.delete(sessions).where(eq(sessions.distributorId, id));
+      console.log(`[DELETE USER] sessions eliminadas`);
+      
+      // Eliminar códigos de verificación
+      await tx.delete(verificationCodes).where(eq(verificationCodes.distributorId, id));
+      console.log(`[DELETE USER] verification_codes eliminados`);
+      
+      // Eliminar notificaciones
+      await tx.delete(notifications).where(eq(notifications.userId, id));
+      console.log(`[DELETE USER] notifications eliminadas`);
+      
+      // Eliminar rebate records
+      await tx.delete(rebateRecords).where(eq(rebateRecords.distributorId, id));
+      console.log(`[DELETE USER] rebate_records eliminados`);
+      
+      // Eliminar backups
+      await tx.delete(backups).where(eq(backups.createdBy, id));
+      console.log(`[DELETE USER] backups eliminados`);
+      
+      // Eliminar price history
+      await tx.delete(priceHistory).where(eq(priceHistory.changedBy, id));
+      console.log(`[DELETE USER] price_history eliminados`);
+      
+      // Eliminar import batches
+      await tx.delete(importBatches).where(eq(importBatches.uploadedBy, id));
+      console.log(`[DELETE USER] import_batches eliminados`);
+      
+      // ===== PASO 2: Eliminar chat (mensajes primero, luego conversaciones) =====
+      
+      const userConversations = await tx.select({ id: chatConversations.id }).from(chatConversations).where(eq(chatConversations.userId, id));
+      for (const conv of userConversations) {
+        await tx.delete(chatMessages).where(eq(chatMessages.conversationId, conv.id));
+      }
+      await tx.delete(chatConversations).where(eq(chatConversations.userId, id));
+      console.log(`[DELETE USER] chat eliminado`);
+      
+      // ===== PASO 3: Eliminar cotizaciones (items primero, luego quotes) =====
+      
+      const userQuotes = await tx.select({ id: quotes.id }).from(quotes).where(eq(quotes.distributorId, id));
+      for (const quote of userQuotes) {
+        await tx.delete(quoteItems).where(eq(quoteItems.quoteId, quote.id));
+      }
+      await tx.delete(quotes).where(eq(quotes.distributorId, id));
+      console.log(`[DELETE USER] quotes eliminadas`);
+      
+      // ===== PASO 4: Eliminar órdenes de compra (items primero, luego orders) =====
+      
+      const userOrders = await tx.select({ id: purchaseOrders.id }).from(purchaseOrders).where(eq(purchaseOrders.distributorId, id));
+      for (const order of userOrders) {
+        await tx.delete(purchaseOrderItems).where(eq(purchaseOrderItems.purchaseOrderId, order.id));
+      }
+      await tx.delete(purchaseOrders).where(eq(purchaseOrders.distributorId, id));
+      console.log(`[DELETE USER] purchase_orders eliminadas`);
+      
+      // ===== PASO 5: Eliminar proyectos (updates primero, luego projects) =====
+      
+      const userProjects = await tx.select({ id: projects.id }).from(projects).where(eq(projects.distributorId, id));
+      for (const project of userProjects) {
+        await tx.delete(projectUpdates).where(eq(projectUpdates.projectId, project.id));
+      }
+      await tx.delete(projects).where(eq(projects.distributorId, id));
+      console.log(`[DELETE USER] projects eliminados`);
+      
+      // ===== PASO 6: Eliminar clientes =====
+      
+      await tx.delete(customers).where(eq(customers.distributorId, id));
+      console.log(`[DELETE USER] customers eliminados`);
+      
+      // ===== PASO 7: FINALMENTE eliminar el distribuidor =====
+      
+      await tx.delete(distributors).where(eq(distributors.id, id));
+      console.log(`[DELETE USER] Usuario ${id} eliminado exitosamente`);
+    });
+  } catch (error) {
+    console.error(`[DELETE USER] Error completo:`, error);
+    throw error;
+  }
+}
+
+3. IMPORTANTE: Asegúrate de que TODAS estas tablas estén importadas al inicio de server/storage.ts:
+
+import { 
+  distributors, 
+  sessions, 
+  verificationCodes, 
+  notifications, 
+  auditLogs, 
+  rebateRecords, 
+  backups, 
+  priceHistory, 
+  importBatches, 
+  chatConversations, 
+  chatMessages, 
+  quotes, 
+  quoteItems, 
+  purchaseOrders, 
+  purchaseOrderItems, 
+  projects, 
+  projectUpdates, 
+  customers 
+} from "@shared/schema";
+
+4. Si alguna tabla no existe en el schema, elimina esa línea del código.
+
+5. Verifica que todos los nombres de columnas sean correctos comparando con shared/schema.ts (ejemplo: si es `userId` o `user_id`, si es `distributorId` o `distributor_id`, etc.)
+
+Implementa estos cambios y asegúrate de que el código compile sin errores.

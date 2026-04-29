@@ -1,0 +1,916 @@
+# Prompts Fase Final - Llegar al 100% Enterprise
+## 4 Bloques: Infraestructura, Testing, CI/CD+Monitoring, Agilidad
+
+> Ejecuta cada bloque en Replit secuencialmente. Cada bloque tiene 2-3 prompts.
+
+---
+
+# BLOQUE A: INFRAESTRUCTURA Y TOLERANCIA A FALLOS (Fault-tolerant → 50% a 95%)
+
+---
+
+## Prompt A.1 - PM2 Cluster Mode + Database Connection Pooling
+
+```
+Actua como un experto en infraestructura de produccion enterprise con Node.js. Necesito configurar el sistema para alta disponibilidad.
+
+=== PM2 CLUSTER MODE ===
+
+1. En `ecosystem.config.js` (o .cjs), asegurate de que la configuracion sea:
+
+   module.exports = {
+     apps: [{
+       name: 'b2b-quote-system',
+       script: './dist/index.js',
+       instances: process.env.PM2_INSTANCES || 'max',
+       exec_mode: 'cluster',
+       max_memory_restart: '512M',
+       restart_delay: 4000,
+       max_restarts: 10,
+       min_uptime: '10s',
+       kill_timeout: 5000,
+       listen_timeout: 10000,
+       autorestart: true,
+       watch: false,
+       merge_logs: true,
+       env_production: {
+         NODE_ENV: 'production',
+         PORT: 5000
+       }
+     }]
+   };
+
+2. IMPORTANTE para cluster mode: Verifica que NO haya estado en memoria compartida entre requests:
+   - Busca variables globales o Map/Set a nivel de modulo que almacenen estado de usuario
+   - Si encuentras algun cache en memoria (como rate limit counters manuales), documenta con comentario que en cluster mode cada worker tiene su propia memoria
+   - El rate limiter de express-rate-limit ya es compatible con cluster mode usando MemoryStore por defecto (cada worker tiene su contador separado, lo cual es aceptable)
+
+=== DATABASE CONNECTION POOLING ===
+
+3. En `server/db.ts` o donde se configure la conexion a PostgreSQL:
+   - Configura el pool con parametros optimizados:
+     const pool = new Pool({
+       connectionString: process.env.DATABASE_URL,
+       max: 20,                    // max conexiones por worker
+       idleTimeoutMillis: 30000,   // cerrar idle connections despues de 30s
+       connectionTimeoutMillis: 5000, // timeout al conectar
+       maxUses: 7500,              // reciclar conexion despues de 7500 queries (previene memory leaks)
+     });
+   - Agrega un event listener para errores del pool:
+     pool.on('error', (err) => {
+       logger.error({ err }, 'Error inesperado en conexion de pool PostgreSQL');
+     });
+
+4. En `server/index.ts` (graceful shutdown):
+   - Asegurate de que al cerrar el servidor, tambien se cierre el pool:
+     await pool.end();
+   - Esto debe pasar DESPUES de que el servidor deje de aceptar conexiones
+
+=== VARIABLES DE ENTORNO ===
+
+5. En `.env.example`, agrega:
+   PM2_INSTANCES=max  # Numero de workers PM2 ('max' usa todos los CPU cores, o un numero especifico)
+   DB_POOL_MAX=20     # Conexiones maximas por worker al pool de PostgreSQL
+
+Verifica que la app compile y arranque correctamente.
+```
+
+---
+
+## Prompt A.2 - Cola de Emails Resiliente + Reintentos
+
+```
+Actua como un experto en sistemas distribuidos enterprise. El sistema actual envia emails sincrono - si Resend falla, el email se pierde. Necesito una cola de emails resiliente.
+
+1. Crea `server/services/email-queue.ts`:
+
+   import { db } from '../db';
+   import logger from '../utils/logger';
+
+   // Tabla temporal en memoria para la cola (sin depender de Redis)
+   interface QueuedEmail {
+     id: string;
+     to: string;
+     subject: string;
+     html: string;
+     from?: string;
+     replyTo?: string;
+     attempts: number;
+     maxAttempts: number;
+     nextRetryAt: Date;
+     status: 'pending' | 'processing' | 'sent' | 'failed';
+     error?: string;
+     createdAt: Date;
+   }
+
+   const emailQueue: Map<string, QueuedEmail> = new Map();
+   let processingInterval: NodeJS.Timeout | null = null;
+
+   Implementa:
+
+   a) `enqueueEmail(options: { to, subject, html, from?, replyTo?, maxAttempts?: number }): string`
+      - Genera UUID como id
+      - Agrega a emailQueue con status 'pending', attempts: 0, maxAttempts: 3
+      - Retorna el id para tracking
+      - Logea: "Email encolado para [to_ofuscado], id: [id]"
+
+   b) `processQueue(): Promise<void>`
+      - Busca emails con status 'pending' cuyo nextRetryAt <= now
+      - Para cada uno:
+        * Cambia status a 'processing'
+        * Intenta enviar via Resend (importa el servicio actual de envio)
+        * Si exito: status = 'sent', logea exito
+        * Si falla: attempts++, si attempts < maxAttempts -> status = 'pending', nextRetryAt = now + (2^attempts * 60 * 1000) (backoff exponencial: 2min, 4min, 8min). Si attempts >= maxAttempts -> status = 'failed', logea error
+
+   c) `startEmailQueueProcessor()`: Inicia un setInterval cada 30 segundos que llama processQueue()
+
+   d) `stopEmailQueueProcessor()`: Limpia el interval
+
+   e) `getQueueStats(): { pending, processing, sent, failed, total }`
+
+2. En `server/index.ts`:
+   - Importa e inicia el procesador al arrancar: startEmailQueueProcessor()
+   - En graceful shutdown: stopEmailQueueProcessor()
+
+3. Modifica los puntos donde se envian emails para usar la cola:
+   - En `server/services/otp.ts`: Donde se envia el OTP por email, usa enqueueEmail() en lugar de enviar directamente
+   - En `server/services/campaign-sender.ts`: Los emails de campana ya tienen su propia logica, pero agrega un fallback: si el envio directo falla, encola con enqueueEmail()
+   - En las rutas de forgot-password: Usa enqueueEmail() para el email de reset
+
+4. Agrega endpoint GET `/api/admin/email-queue/stats` (solo superadmin):
+   - Retorna getQueueStats()
+
+NOTA: Esta es una implementacion in-memory. Si el proceso muere, los emails pendientes se pierden. Esto es aceptable como primera iteracion. Para produccion avanzada se migraria a Redis o una tabla en PostgreSQL. Agrega un comentario TODO indicando esto.
+
+Verifica que la app compile y que el envio de OTP siga funcionando.
+```
+
+---
+
+## Prompt A.3 - Backup Encriptado + Scheduler Automatico
+
+```
+Actua como un experto en seguridad de datos enterprise. Necesito que los backups se encripten y se generen automaticamente.
+
+=== BACKUP ENCRYPTION ===
+
+1. En `server/services/backup.ts`:
+   - Despues de generar el JSON del backup, ANTES de escribirlo a disco:
+     * Importa crypto de Node.js
+     * Genera un IV aleatorio de 16 bytes
+     * Usa AES-256-GCM con la variable ENCRYPTION_KEY (que ya debe existir del trabajo anterior)
+     * Encripta el JSON stringificado
+     * Escribe al disco: IV (16 bytes) + authTag (16 bytes) + ciphertext
+     * Cambia la extension del archivo a .enc: backup-airpipe-2024-01-01.json.enc
+
+   - Crea funcion `decryptBackup(filepath: string): string`:
+     * Lee el archivo
+     * Extrae IV (primeros 16 bytes), authTag (siguientes 16 bytes), ciphertext (resto)
+     * Desencripta con AES-256-GCM
+     * Retorna el JSON string
+
+   - En el endpoint de descarga de backup:
+     * Si el archivo termina en .enc, desencripta antes de enviar al admin
+     * Retorna el JSON desencriptado como descarga
+     * Si ENCRYPTION_KEY no esta configurada, el backup se genera sin encriptar (backward compatible)
+
+=== AUTOMATIC BACKUP SCHEDULER ===
+
+2. Crea `server/services/backup-scheduler.ts`:
+   import cron from 'node-cron'; // Instala: npm install node-cron @types/node-cron
+
+   - Schedule un backup automatico diario a las 2:00 AM (horario del servidor):
+     cron.schedule('0 2 * * *', async () => {
+       try {
+         await createBackup({ createdBy: 'system-auto', notes: 'Backup automatico programado' });
+         logger.info('Backup automatico completado exitosamente');
+       } catch (error) {
+         logger.error({ err: error }, 'Error en backup automatico');
+       }
+     });
+
+   - Schedule limpieza de backups expirados cada 6 horas:
+     cron.schedule('0 */6 * * *', async () => {
+       await cleanExpiredBackups();
+       logger.info('Limpieza de backups expirados completada');
+     });
+
+   - Exporta funciones start/stop para graceful shutdown
+
+3. En `server/index.ts`:
+   - Importa e inicia el scheduler al arrancar
+   - En graceful shutdown: detiene el scheduler
+
+4. En `.env.example`:
+   BACKUP_CRON_ENABLED=true   # Habilitar backups automaticos
+   BACKUP_RETENTION_DAYS=7    # Dias de retencion de backups
+
+Verifica que compile. No necesitas probar que el cron se ejecute, solo que la logica de backup + encryption funcione.
+```
+
+---
+
+# BLOQUE B: TESTING PROFUNDO (Robusto → 70% a 95%)
+
+---
+
+## Prompt B.1 - Tests de Integracion Auth
+
+```
+Actua como un experto en testing enterprise. Necesito tests de integracion que prueben el flujo completo de autenticacion. Estos tests deben usar supertest contra la app Express real (sin mocks de DB si es posible, o con mocks si es necesario).
+
+1. Instala si falta: npm install -D supertest @types/supertest
+
+2. Crea `server/__tests__/setup.ts` (si no existe o mejoralo):
+   import { Express } from 'express';
+
+   // Exporta una funcion que cree la app Express para testing
+   // Si la app ya exporta la instancia, usa esa
+   // Si no, crea un helper que inicialice la app sin escuchar en puerto
+
+   NOTA: Si no es posible importar la app facilmente, usa mocks para la DB y prueba los handlers directamente.
+
+3. Crea `server/__tests__/auth.test.ts` con estos tests:
+
+   describe('Authentication', () => {
+     describe('POST /api/auth/password-login', () => {
+       test('retorna 400 con email invalido (Zod validation)');
+       test('retorna 401 con credenciales incorrectas y mensaje generico');
+       test('retorna 401 con email inexistente y MISMO mensaje generico (anti-enumeracion)');
+       test('el tiempo de respuesta es similar para email existente vs inexistente (timing safe)');
+       test('retorna 429 despues de multiples intentos fallidos (rate limiting)');
+     });
+
+     describe('POST /api/auth/register', () => {
+       test('retorna 400 si password no tiene mayuscula');
+       test('retorna 400 si password tiene menos de 8 caracteres');
+       test('retorna 400 si email es invalido');
+       test('retorna 400 si name es muy corto');
+       test('no revela si email ya existe (anti-enumeracion)');
+     });
+
+     describe('POST /api/auth/forgot-password', () => {
+       test('siempre retorna 200 con mensaje generico, email exista o no');
+       test('tiempo de respuesta incluye delay aleatorio');
+     });
+
+     describe('GET /api/auth/me', () => {
+       test('retorna 401 sin cookie de sesion');
+       test('retorna 401 con cookie de sesion expirada');
+     });
+
+     describe('POST /api/auth/logout', () => {
+       test('retorna 200 y limpia la cookie de sesion');
+     });
+   });
+
+   Para los tests que necesitan DB:
+   - Si tienes TEST_DATABASE_URL, usa una DB de test
+   - Si no, usa mocks: mockea el modulo de storage/db para simular respuestas
+   - Para el test de timing, mide Date.now() antes y despues y verifica que la diferencia es < 500ms para ambos casos
+
+4. Asegurate de que los tests se puedan ejecutar con: npm test
+```
+
+---
+
+## Prompt B.2 - Tests de Logica de Negocio (Quotes, Orders, Products)
+
+```
+Actua como un experto en testing enterprise. Necesito tests unitarios para la logica de negocio critica.
+
+1. Crea `server/__tests__/business-logic.test.ts`:
+
+   describe('Calculos de Cotizacion', () => {
+     // Importa las constantes de descuento del schema
+     test('descuento base de 30% se aplica correctamente');
+     test('descuento por nivel bronce se calcula correctamente');
+     test('descuento por nivel plata se calcula correctamente');
+     test('descuento por nivel oro se calcula correctamente');
+     test('descuento por nivel platino se calcula correctamente');
+     test('descuento por nivel partner (65%) se calcula correctamente');
+     test('IVA de 16% se calcula sobre el subtotal con descuento');
+     test('total = subtotal - descuento + IVA');
+     test('lineTotalUsd = quantity * salePriceUsd para cada item');
+     test('cantidad maxima por item (999999) se respeta');
+     test('precio no puede ser negativo');
+     test('descuento no puede exceder 100%');
+   });
+
+   describe('Validacion de Productos', () => {
+     test('SKU no puede exceder 50 caracteres');
+     test('nombre no puede exceder 200 caracteres');
+     test('precio lista debe ser positivo');
+     test('SKU debe ser unico (si se puede verificar)');
+   });
+
+   describe('Validacion de Clientes', () => {
+     test('nombre es requerido y no puede estar vacio');
+     test('email debe tener formato valido');
+     test('RFC mexicano debe tener 12-13 caracteres alfanumericos');
+     test('telefono no puede exceder 20 caracteres');
+   });
+
+   describe('Validacion de Proyectos', () => {
+     test('periodo de proteccion es 90 dias');
+     test('proyecto debe tener nombre');
+     test('proyecto debe pertenecer a un distribuidor');
+   });
+
+   describe('Sesiones', () => {
+     test('sesion normal expira en 7 dias');
+     test('sesion con recordarme expira en 30 dias');
+     test('idle timeout de 30 minutos se aplica siempre');
+   });
+
+2. Crea `server/__tests__/validators.test.ts` (ampliar el existente si ya hay uno):
+
+   describe('Auth Validators', () => {
+     test('loginSchema acepta email y password validos');
+     test('loginSchema rechaza email sin @');
+     test('loginSchema rechaza password vacio');
+     test('registerSchema rechaza password sin mayuscula');
+     test('registerSchema rechaza password sin numero');
+     test('registerSchema acepta password fuerte');
+     test('forgotPasswordSchema acepta email valido');
+     test('forgotPasswordSchema rechaza email invalido');
+   });
+
+   describe('Customer Validators', () => {
+     test('createCustomerSchema acepta datos validos');
+     test('createCustomerSchema rechaza nombre vacio');
+     test('createCustomerSchema rechaza email invalido');
+     test('updateCustomerSchema acepta campos parciales');
+   });
+
+   describe('Quote Validators', () => {
+     test('createQuoteSchema acepta cotizacion con items');
+     test('createQuoteSchema rechaza cotizacion sin items');
+     test('createQuoteSchema rechaza quantity negativa');
+     test('createQuoteSchema rechaza quantity mayor a 999999');
+     test('createQuoteSchema rechaza customerId no numerico');
+   });
+
+   describe('Product Validators', () => {
+     test('createProductSchema acepta producto valido');
+     test('createProductSchema rechaza nombre vacio');
+     test('createProductSchema rechaza precio negativo');
+     test('updateProductSchema acepta actualizacion parcial');
+   });
+
+3. Ejecuta: npm test y asegurate de que TODOS los tests pasen.
+
+IMPORTANTE: Usa los schemas Zod y constantes que ya existen en el codigo. No inventes valores - importa las constantes reales (SESSION_EXPIRY, IDLE_TIMEOUT, DISCOUNT_LEVELS, etc.) del schema o archivos de config.
+```
+
+---
+
+## Prompt B.3 - Tests de Seguridad y Utilidades
+
+```
+Actua como un experto en testing de seguridad. Necesito tests que verifiquen que las protecciones de seguridad funcionan correctamente.
+
+1. Crea `server/__tests__/security.test.ts`:
+
+   describe('File Upload Security', () => {
+     test('validateMagicBytes acepta JPEG valido (FF D8 FF)');
+     test('validateMagicBytes acepta PNG valido (89 50 4E 47)');
+     test('validateMagicBytes acepta GIF valido (47 49 46 38)');
+     test('validateMagicBytes acepta WebP valido (RIFF...WEBP)');
+     test('validateMagicBytes rechaza archivo con extension .jpg pero bytes de PNG');
+     test('validateMagicBytes rechaza buffer vacio');
+     test('validateMagicBytes rechaza buffer muy corto (< 4 bytes)');
+     test('validateMagicBytes rechaza tipo MIME desconocido');
+     test('sanitizeFilename elimina caracteres especiales');
+     test('sanitizeFilename previene path traversal (../)');
+     test('sanitizeFilename previene path traversal con backslash (..\)');
+     test('sanitizeFilename limita longitud a 100 caracteres');
+     test('sanitizeFilename maneja nombres con espacios');
+     test('generateSafeFilename genera nombres unicos (no repetidos)');
+     test('generateSafeFilename incluye extension valida');
+     test('validateFileSize acepta archivo dentro del limite');
+     test('validateFileSize rechaza archivo que excede el limite');
+   });
+
+   describe('Encryption', () => {
+     // Solo si encryption.ts existe
+     test('encrypt + decrypt retorna el texto original');
+     test('encrypt genera output diferente para el mismo input (IV aleatorio)');
+     test('decrypt falla gracefully con datos corruptos');
+     test('decrypt falla gracefully con ciphertext vacio');
+     test('encrypt maneja strings vacios');
+     test('encrypt maneja strings largos (10000 chars)');
+     test('encrypt maneja caracteres especiales y unicode');
+   });
+
+   describe('Input Sanitization', () => {
+     // Importa sanitizeInput de server/utils/sanitize.ts
+     test('sanitizeInput elimina tags HTML basicos');
+     test('sanitizeInput previene XSS con script tags');
+     test('sanitizeInput previene XSS con event handlers (onerror, onload)');
+     test('sanitizeInput maneja null/undefined gracefully');
+     test('sanitizeInput preserva texto normal sin cambios');
+     test('sanitizeInput maneja caracteres especiales (&, <, >, ", comillas)');
+   });
+
+   describe('Error Handler', () => {
+     test('error operacional retorna el mensaje del error');
+     test('error no operacional retorna mensaje generico');
+     test('NUNCA incluye stack trace en la respuesta');
+     test('statusCode default es 500');
+     test('maneja headersSent correctamente');
+   });
+
+2. Crea `server/__tests__/transaction.test.ts`:
+
+   describe('withTransaction', () => {
+     // Estos tests pueden ser unitarios mockeando db.transaction
+     test('retorna el resultado del callback si exito');
+     test('hace rollback si el callback lanza error');
+     test('propaga el error original despues del rollback');
+     test('logea el nombre de la transaccion en caso de error');
+   });
+
+3. Ejecuta: npm test y verifica que todos pasen.
+
+NOTA: Si algun modulo no se puede importar facilmente en tests (por dependencias circulares o DB), mockea lo necesario con vi.mock(). El objetivo es probar la LOGICA, no las conexiones.
+```
+
+---
+
+# BLOQUE C: CI/CD + MONITORING (→ 95%)
+
+---
+
+## Prompt C.1 - GitHub Actions CI/CD Pipeline
+
+```
+Actua como un experto en DevOps enterprise. Crea un pipeline de CI/CD con GitHub Actions.
+
+1. Crea `.github/workflows/ci.yml`:
+
+   name: CI Pipeline
+   on:
+     push:
+       branches: [main, develop]
+     pull_request:
+       branches: [main]
+
+   jobs:
+     lint-and-typecheck:
+       runs-on: ubuntu-latest
+       steps:
+         - uses: actions/checkout@v4
+         - uses: actions/setup-node@v4
+           with:
+             node-version: '20'
+             cache: 'npm'
+         - run: npm ci
+         - run: npx tsc --noEmit
+         - run: npm run lint --if-present
+
+     test:
+       runs-on: ubuntu-latest
+       needs: lint-and-typecheck
+       steps:
+         - uses: actions/checkout@v4
+         - uses: actions/setup-node@v4
+           with:
+             node-version: '20'
+             cache: 'npm'
+         - run: npm ci
+         - run: npm test
+         - name: Upload test results
+           uses: actions/upload-artifact@v4
+           if: always()
+           with:
+             name: test-results
+             path: coverage/
+
+     security-audit:
+       runs-on: ubuntu-latest
+       steps:
+         - uses: actions/checkout@v4
+         - uses: actions/setup-node@v4
+           with:
+             node-version: '20'
+             cache: 'npm'
+         - run: npm ci
+         - run: npm audit --audit-level=high
+           continue-on-error: true
+         - name: Check for known vulnerabilities
+           run: npx better-npm-audit audit --level high
+           continue-on-error: true
+
+     build:
+       runs-on: ubuntu-latest
+       needs: [test, security-audit]
+       steps:
+         - uses: actions/checkout@v4
+         - uses: actions/setup-node@v4
+           with:
+             node-version: '20'
+             cache: 'npm'
+         - run: npm ci
+         - run: npm run build
+         - name: Upload build artifacts
+           uses: actions/upload-artifact@v4
+           with:
+             name: build
+             path: dist/
+
+2. En `package.json`, asegurate de que existan estos scripts:
+   "lint": "tsc --noEmit",
+   "test": "vitest run",
+   "test:coverage": "vitest run --coverage",
+   "build": "vite build && esbuild server/index.ts --bundle --platform=node --outdir=dist --format=esm --external:pg-native"
+
+   NOTA: Ajusta el script de build al que ya exista en el proyecto. Solo asegurate de que funcione.
+
+3. Crea `.github/workflows/dependency-review.yml`:
+
+   name: Dependency Review
+   on: pull_request
+   permissions:
+     contents: read
+   jobs:
+     dependency-review:
+       runs-on: ubuntu-latest
+       steps:
+         - uses: actions/checkout@v4
+         - uses: actions/dependency-review-action@v4
+           with:
+             fail-on-severity: high
+
+4. Agrega al package.json un script de audit:
+   "audit:security": "npm audit --audit-level=high"
+
+Verifica que `npm run lint`, `npm test`, y `npm run build` funcionen localmente antes de commitear el workflow.
+```
+
+---
+
+## Prompt C.2 - Monitoring y Alertas In-App
+
+```
+Actua como un experto en monitoring enterprise. Necesito un sistema basico de monitoring y alertas que funcione SIN servicios externos (Datadog, New Relic, etc.).
+
+1. Crea `server/services/monitor.ts`:
+
+   Interface de metricas:
+   interface AppMetrics {
+     requests: { total: number; byStatus: Record<number, number>; byEndpoint: Record<string, { count: number; totalTime: number; maxTime: number }> };
+     errors: { total: number; last10: Array<{ timestamp: string; method: string; path: string; statusCode: number; message: string }> };
+     system: { startedAt: Date; lastChecked: Date };
+   }
+
+   Implementa:
+   a) `recordRequest(method, path, statusCode, responseTimeMs)` - Registra cada request
+   b) `recordError(method, path, statusCode, message)` - Registra errores (4xx y 5xx)
+   c) `getMetrics(): AppMetrics` - Retorna metricas actuales
+   d) `getTopSlowEndpoints(limit: number)` - Top N endpoints mas lentos
+   e) `resetMetrics()` - Reset para tests
+
+2. Crea middleware `server/middleware/metrics.ts`:
+   - Mide responseTime de cada request
+   - Llama recordRequest() al finalizar
+   - Si statusCode >= 400, llama recordError()
+   - Debe ser el PRIMER middleware (antes de rutas)
+
+3. Crea endpoint GET `/api/admin/metrics` (solo superadmin):
+   - Retorna getMetrics()
+   - Incluye:
+     * Total requests desde inicio
+     * Requests por status code (200, 201, 400, 401, 404, 500)
+     * Top 10 endpoints mas lentos (promedio y maximo responseTime)
+     * Ultimos 10 errores con timestamp, path y mensaje
+     * Uptime del proceso
+     * Memoria usada (heapUsed, rss)
+
+4. Crea `server/services/alerting.ts`:
+   - Sistema basico de alertas por umbrales:
+
+   interface AlertRule {
+     name: string;
+     condition: () => boolean;
+     message: string;
+     cooldownMinutes: number;
+     lastTriggered?: Date;
+   }
+
+   Reglas predefinidas:
+   a) Error rate > 10% en los ultimos 5 minutos -> alerta
+   b) Memoria heap > 80% del total -> alerta
+   c) Response time promedio > 5 segundos -> alerta
+   d) Mas de 50 errores 500 en 1 hora -> alerta
+
+   Cuando se dispara una alerta:
+   - Logea con logger.fatal({ alert: rule.name }, rule.message)
+   - Si hay EMAIL_ALERT_TO configurado en env, encola un email de alerta (usa enqueueEmail si existe)
+   - Respeta cooldown para no spamear
+
+   Ejecuta verificacion de alertas cada 60 segundos.
+
+5. En `server/index.ts`:
+   - Monta el middleware de metricas
+   - Inicia el servicio de alertas
+   - En graceful shutdown: detiene alertas
+
+6. En `.env.example`:
+   EMAIL_ALERT_TO=admin@airpipe.com.mx  # Email para recibir alertas criticas (opcional)
+
+Verifica que compile y que las metricas se registren correctamente.
+```
+
+---
+
+# BLOQUE D: AGILIDAD Y MANTENIBILIDAD (→ 100%)
+
+---
+
+## Prompt D.1 - Database Indexes + Migrations
+
+```
+Actua como un DBA enterprise con Drizzle ORM. La base de datos tiene 32 tablas pero CERO indices explicitamente definidos (solo los implicitos de las columnas UNIQUE). Esto causa queries lentas a medida que crecen los datos.
+
+1. En `shared/schema.ts`, agrega indices usando la API de Drizzle ORM. Agrega estos bloques DESPUES de cada definicion de tabla correspondiente:
+
+   METODO: Usa la funcion `index` de Drizzle. Ejemplo:
+   import { pgTable, index, uniqueIndex } from "drizzle-orm/pg-core";
+
+   // Despues de definir la tabla, agrega indices asi:
+   // O dentro de la definicion de tabla si Drizzle lo permite
+
+   INDICES CRITICOS A AGREGAR (los mas importantes primero):
+
+   -- Sesiones y Auth (impacto en CADA request) --
+   sessions: index en (distributorId)
+   sessions: index en (expiresAt) -- para cleanup
+   verification_codes: index en (distributorId, expiresAt)
+
+   -- Entidades de negocio (impacto en CADA pagina) --
+   customers: index en (distributorId)
+   quotes: index en (distributorId, status)
+   quotes: index en (customerId)
+   quotes: index en (projectId)
+   quote_items: index en (quoteId)
+   purchase_orders: index en (distributorId, status)
+   purchase_orders: index en (projectId)
+   purchase_order_items: index en (purchaseOrderId)
+   products: index en (categoryId)
+   projects: index en (distributorId, status)
+   project_updates: index en (projectId)
+
+   -- Audit y Analytics --
+   audit_logs: index en (userId, createdAt)
+   audit_logs: index en (entityType, entityId)
+   analytics_events: index en (userId, createdAt)
+   notifications: index en (userId, isRead)
+   price_history: index en (productId)
+
+   -- Campanas --
+   email_campaigns: index en (sentBy, status)
+   email_campaign_recipients: index en (campaignId, status)
+   campaign_images: index en (campaignId)
+
+   -- Calendar --
+   calendar_events: index en (userId, startDate)
+
+   -- Misc --
+   chat_conversations: index en (userId)
+   chat_messages: index en (conversationId)
+   access_requests: index en (status)
+   category_visibility: index en (categoryId, userId)
+   product_audit_log: index en (entityType, entityId)
+   bulk_import_logs: index en (userId, status)
+   backups: index en (expiresAt)
+   rebate_records: index en (distributorId)
+   rebate_records: index en (rebatePeriodId)
+
+2. La sintaxis en Drizzle ORM para indices es:
+
+   // Opcion 1: Indices como tercer parametro de pgTable
+   export const customers = pgTable('customers', {
+     // ... columns
+   }, (table) => [
+     index('idx_customers_distributor').on(table.distributorId),
+   ]);
+
+   // Opcion 2: Indices compuestos
+   index('idx_quotes_distributor_status').on(table.distributorId, table.status)
+
+   IMPORTANTE: Verifica cual sintaxis usa tu version de Drizzle ORM (puede variar).
+   Si pgTable acepta un tercer argumento de funcion, usa ese.
+   Si no, usa la sintaxis alternativa que Drizzle soporte.
+
+3. Despues de agregar los indices al schema, genera la migracion:
+   npx drizzle-kit generate
+
+   Esto creara archivos SQL en la carpeta de migraciones.
+
+4. IMPORTANTE: NO ejecutes la migracion automaticamente. Solo generala. El admin la revisara y ejecutara manualmente en produccion.
+
+5. Documenta en un comentario al inicio de schema.ts:
+   // INDEXES: 30+ indices definidos para optimizar queries frecuentes
+   // Para aplicar: npx drizzle-kit push o ejecutar la migracion generada
+
+Verifica que el schema compile sin errores.
+```
+
+---
+
+## Prompt D.2 - ESLint + Prettier + API Documentation
+
+```
+Actua como un experto en calidad de codigo enterprise. Necesito configurar linting, formateo automatico y documentacion de API.
+
+=== ESLINT + PRETTIER ===
+
+1. Instala: npm install -D eslint @typescript-eslint/eslint-plugin @typescript-eslint/parser prettier eslint-config-prettier
+
+2. Crea `eslint.config.js` (ESLint flat config):
+
+   import tsParser from '@typescript-eslint/parser';
+   import tsPlugin from '@typescript-eslint/eslint-plugin';
+
+   export default [
+     {
+       files: ['**/*.ts', '**/*.tsx'],
+       languageOptions: {
+         parser: tsParser,
+         parserOptions: { ecmaVersion: 2022, sourceType: 'module' }
+       },
+       plugins: { '@typescript-eslint': tsPlugin },
+       rules: {
+         'no-console': 'warn',
+         '@typescript-eslint/no-explicit-any': 'warn',
+         '@typescript-eslint/no-unused-vars': ['warn', { argsIgnorePattern: '^_' }],
+         'no-return-await': 'error',
+         'prefer-const': 'error',
+         'no-var': 'error',
+         'eqeqeq': ['error', 'always'],
+       }
+     },
+     {
+       ignores: ['dist/', 'node_modules/', '.git/', 'migrations/']
+     }
+   ];
+
+3. Crea `.prettierrc`:
+   {
+     "semi": true,
+     "singleQuote": true,
+     "tabWidth": 2,
+     "trailingComma": "all",
+     "printWidth": 100,
+     "arrowParens": "always"
+   }
+
+4. En `package.json`, agrega scripts:
+   "lint": "eslint server/ shared/ --ext .ts",
+   "lint:fix": "eslint server/ shared/ --ext .ts --fix",
+   "format": "prettier --write 'server/**/*.ts' 'shared/**/*.ts' 'client/src/**/*.{ts,tsx}'",
+   "format:check": "prettier --check 'server/**/*.ts' 'shared/**/*.ts'"
+
+=== API DOCUMENTATION (OpenAPI basico) ===
+
+5. Crea `server/docs/api-spec.ts`:
+   - Exporta un objeto OpenAPI 3.0 basico con la documentacion de los endpoints principales:
+
+   export const apiSpec = {
+     openapi: '3.0.0',
+     info: {
+       title: 'B2B Quote System API - AIRpipe',
+       version: '1.0.0',
+       description: 'API para gestion de cotizaciones B2B, distribuidores y productos'
+     },
+     servers: [{ url: '/api/v1', description: 'API Principal' }],
+     paths: {
+       '/auth/login': { post: { summary: 'Login con email y password', tags: ['Auth'] } },
+       '/auth/register': { post: { summary: 'Registro de nuevo distribuidor', tags: ['Auth'] } },
+       '/customers': {
+         get: { summary: 'Listar clientes del distribuidor', tags: ['Customers'], security: [{ session: [] }] },
+         post: { summary: 'Crear nuevo cliente', tags: ['Customers'], security: [{ session: [] }] }
+       },
+       '/quotes': {
+         get: { summary: 'Listar cotizaciones', tags: ['Quotes'], security: [{ session: [] }] },
+         post: { summary: 'Crear nueva cotizacion', tags: ['Quotes'], security: [{ session: [] }] }
+       },
+       '/products': {
+         get: { summary: 'Listar productos', tags: ['Products'], security: [{ session: [] }] }
+       },
+       '/purchase-orders': {
+         get: { summary: 'Listar ordenes de compra', tags: ['Orders'], security: [{ session: [] }] },
+         post: { summary: 'Crear orden de compra', tags: ['Orders'], security: [{ session: [] }] }
+       },
+       '/projects': {
+         get: { summary: 'Listar proyectos', tags: ['Projects'], security: [{ session: [] }] },
+         post: { summary: 'Crear proyecto', tags: ['Projects'], security: [{ session: [] }] }
+       },
+       '/health': { get: { summary: 'Health check detallado', tags: ['System'] } },
+       '/health/live': { get: { summary: 'Liveness probe', tags: ['System'] } },
+       '/health/ready': { get: { summary: 'Readiness probe', tags: ['System'] } },
+     }
+   };
+
+6. Agrega endpoint GET `/api/docs` que retorne el apiSpec como JSON.
+   - Sin autenticacion requerida
+
+NO ejecutes lint:fix automaticamente - solo configura las herramientas. El equipo decidira cuando correr el fix.
+
+Verifica que todo compile.
+```
+
+---
+
+## Prompt D.3 - Hardening Final y Checklist de Produccion
+
+```
+Actua como un CTO haciendo la revision final antes de lanzar a produccion. Ejecuta este checklist de hardening final:
+
+=== SECRETS VALIDATION AT STARTUP ===
+
+1. En `server/utils/env-validator.ts` (mejora lo existente):
+   - Valida al iniciar la app ANTES de todo lo demas:
+     REQUERIDAS (app NO arranca sin ellas):
+       DATABASE_URL (debe empezar con postgresql://)
+       SESSION_SECRET (min 32 caracteres)
+
+     REQUERIDAS EN PRODUCCION:
+       ENCRYPTION_KEY (min 32 caracteres, requerida si NODE_ENV=production)
+       CSRF_SECRET (min 32 caracteres, requerida si NODE_ENV=production)
+
+     OPCIONALES CON WARNING:
+       RESEND_API_KEY (si falta, logea warning: "Email sending deshabilitado")
+       OPENAI_API_KEY (si falta, logea warning: "AI assistant deshabilitado")
+       EMAIL_ALERT_TO (si falta, logea warning: "Alertas por email deshabilitadas")
+
+   - Si falta una variable requerida, logea EXACTAMENTE cual falta y hace process.exit(1)
+   - Si faltan variables opcionales, logea warning pero continua
+
+=== SECURITY HEADERS FINAL CHECK ===
+
+2. Verifica que `server/index.ts` tenga estos headers via middleware:
+   - X-Content-Type-Options: nosniff (via Helmet)
+   - X-Frame-Options: DENY (via Helmet)
+   - Strict-Transport-Security: max-age=31536000; includeSubDomains (via Helmet)
+   - Referrer-Policy: strict-origin-when-cross-origin (via Helmet)
+   - X-API-Version: 1.0 (header custom)
+   - X-Request-ID: [uuid] (del middleware de logging)
+
+   Si alguno falta, agregalo.
+
+=== DEPENDENCY AUDIT ===
+
+3. Ejecuta: npm audit
+   - Si hay vulnerabilidades HIGH o CRITICAL, intentar resolverlas con: npm audit fix
+   - Si no se pueden resolver automaticamente, documenta cuales son en un comentario en package.json
+
+=== REMOVE DEBUG/DEV ARTIFACTS ===
+
+4. Busca y elimina:
+   - Cualquier console.log que haya quedado (grep -rn "console\." server/ --include="*.ts" | grep -v node_modules | grep -v __tests__)
+   - Archivos .sql de backup en la raiz del proyecto (backup_antes_fase1.sql, full_backup.sql, distributors_backup.sql)
+   - El archivo cookies.txt en la raiz
+   - El archivo main.py en la raiz (parece ser residuo)
+   - Archivos de la carpeta attached_assets/ si son capturas de desarrollo
+
+5. Verifica `.gitignore` incluye:
+   .env
+   node_modules/
+   dist/
+   backups/
+   uploads/
+   *.sql
+   cookies.txt
+   .DS_Store
+
+=== FINAL SMOKE TEST ===
+
+6. Verifica que estos endpoints respondan correctamente:
+   - GET /api/health -> 200
+   - GET /api/health/live -> 200
+   - GET /api/health/ready -> 200 o 503
+   - POST /api/auth/password-login (sin body) -> 400 (validacion Zod)
+   - GET /api/products (sin auth) -> 401
+   - GET /api/docs -> 200 (OpenAPI spec)
+
+7. Ejecuta: npm test -> todos los tests deben pasar
+8. Ejecuta: npm run build -> debe compilar sin errores
+
+Al terminar, muestra un resumen de: tests pasados, warnings de audit, endpoints verificados.
+```
+
+---
+
+# RESUMEN DE EJECUCION
+
+| Bloque | Prompts | Tiempo est. | Impacto |
+|--------|---------|-------------|---------|
+| A - Infraestructura | 3 (cluster, email queue, backup scheduler) | 25 min | Fault-tolerant 50%→95% |
+| B - Testing | 3 (auth, business logic, security) | 30 min | Robusto 70%→95% |
+| C - CI/CD + Monitoring | 2 (GitHub Actions, in-app monitoring) | 20 min | CI/CD y alertas |
+| D - Agilidad | 3 (indexes, linting/docs, hardening final) | 25 min | Agil 60%→95% |
+| **TOTAL** | **11 prompts** | **~100 min** | **66% → ~95-98%** |
+
+> El 2-5% restante seria: Redis para sesiones distribuidas, message broker real (RabbitMQ/SQS), load balancer externo, CDN, y penetration testing profesional. Eso requiere infraestructura fuera de Replit.

@@ -1,0 +1,538 @@
+# B2B Quote System - Prompts Optimizados para Replit
+## Sistema Seguro, Robusto, Agil y a Prueba de Fallos
+
+> **Instrucciones:** Ejecuta cada prompt en Replit de forma secuencial. Cada fase es independiente pero se recomienda seguir el orden. Verifica que la app funcione correctamente despues de cada fase antes de pasar a la siguiente.
+
+---
+
+## FASE 1: SEGURIDAD CRITICA (Prioridad Maxima)
+
+### Prompt 1.1 - Proteccion CSRF y Hardening de Cookies
+
+```
+Actua como un programador experto en seguridad enterprise. Necesito implementar proteccion CSRF y hardening de cookies de sesion en mi sistema B2B. Haz los siguientes cambios SIN romper funcionalidad existente:
+
+1. En `server/index.ts`:
+   - Instala y configura el paquete `csrf-csrf` (doubleCsrf) como middleware ANTES del registro de rutas
+   - Configura las cookies de sesion con: httpOnly: true, secure: true (en produccion), sameSite: 'strict', path: '/'
+   - Asegurate de que las rutas GET/HEAD/OPTIONS esten exentas de CSRF
+   - Agrega la ruta GET `/api/csrf-token` para que el frontend pueda obtener el token
+
+2. En `client/src/lib/queryClient.ts`:
+   - Modifica `apiRequest()` para que en toda peticion POST/PUT/PATCH/DELETE incluya el header `X-CSRF-Token` obtenido de `/api/csrf-token`
+   - Crea un mecanismo de cache para el token CSRF que se renueve automaticamente
+
+3. En `server/middleware/auth.ts`:
+   - Asegurate de que al crear sesiones (login), la cookie se establezca con httpOnly: true, secure: process.env.NODE_ENV === 'production', sameSite: 'strict'
+
+4. En `.env.example`:
+   - Agrega CSRF_SECRET como variable requerida
+
+IMPORTANTE:
+- No modifiques la logica de negocio existente
+- Todas las rutas publicas de auth (/api/auth/login, /api/auth/register, etc.) deben funcionar correctamente con CSRF
+- Usa mensajes de error en espanol
+- Ejecuta un test basico para verificar que login y las operaciones CRUD siguen funcionando
+```
+
+### Prompt 1.2 - Content Security Policy y Headers de Seguridad
+
+```
+Actua como un experto en seguridad web enterprise. Necesito habilitar Content Security Policy y reforzar los headers de seguridad. Haz estos cambios:
+
+1. En `server/index.ts`, modifica la configuracion de Helmet:
+   - ELIMINA `contentSecurityPolicy: false` (actualmente esta en la linea donde se configura helmet)
+   - Configura CSP con estas directivas:
+     * defaultSrc: ["'self'"]
+     * scriptSrc: ["'self'", "'unsafe-inline'"] (necesario para React)
+     * styleSrc: ["'self'", "'unsafe-inline'", "https://fonts.googleapis.com"]
+     * imgSrc: ["'self'", "data:", "blob:", "https://res.cloudinary.com", "https://*.cloudinary.com"]
+     * fontSrc: ["'self'", "https://fonts.gstatic.com"]
+     * connectSrc: ["'self'", "https://api.resend.com"]
+     * frameSrc: ["'none'"]
+     * objectSrc: ["'none'"]
+   - Agrega estos headers adicionales via Helmet:
+     * X-Content-Type-Options: nosniff
+     * X-Frame-Options: DENY
+     * Strict-Transport-Security con max-age=31536000, includeSubDomains
+     * Referrer-Policy: strict-origin-when-cross-origin
+     * Permissions-Policy: camera=(), microphone=(), geolocation=()
+
+2. Verifica que la aplicacion frontend siga cargando correctamente despues del cambio.
+
+IMPORTANTE: Si alguna funcionalidad del frontend se rompe por CSP, ajusta las directivas de forma MINIMA, no desactives CSP completamente. Documenta cualquier excepcion que agregues con un comentario explicando por que es necesaria.
+```
+
+### Prompt 1.3 - Rate Limiting Robusto
+
+```
+Actua como un experto en seguridad enterprise. El rate limiting actual tiene vulnerabilidades criticas. Corrige lo siguiente:
+
+1. En `server/middleware/rateLimit.ts`:
+   - CAMBIA `validate: { xForwardedForHeader: false }` a `validate: { xForwardedForHeader: true }` en TODOS los limitadores
+   - Modifica loginRateLimiter: windowMs a 15 * 60 * 1000 (15 minutos), max a 5 intentos
+   - Modifica otpRateLimiter: windowMs a 15 * 60 * 1000, max a 3
+   - Agrega un keyGenerator inteligente que use req.ip con fallback a req.socket.remoteAddress
+   - Agrega un nuevo `passwordResetLimiter` con: windowMs: 60 * 60 * 1000 (1 hora), max: 3 por email (no por IP)
+   - Agrega `skipSuccessfulRequests: true` al loginRateLimiter para que logins exitosos no consuman intentos
+
+2. En `server/routes.ts`:
+   - Aplica `passwordResetLimiter` a la ruta POST `/api/auth/forgot-password`
+   - Asegurate de que el keyGenerator del passwordResetLimiter use el email del body, no la IP
+
+3. En `server/routes/campaigns.ts`:
+   - Cambia `validate: { xForwardedForHeader: false }` a true en sendCampaignLimiter y uploadImageLimiter
+
+4. Agrega a `server/middleware/rateLimit.ts` un nuevo `accountLockout` middleware:
+   - Despues de 5 intentos fallidos de login para el mismo email, bloquea ese email por 30 minutos
+   - Retorna HTTP 429 con mensaje: "Cuenta bloqueada temporalmente por multiples intentos fallidos. Intenta de nuevo en 30 minutos."
+   - Este lockout debe ser por email, no por IP
+
+Mensajes de error en espanol. No rompas funcionalidad existente.
+```
+
+### Prompt 1.4 - Proteccion de Datos Sensibles
+
+```
+Actua como un experto en seguridad de datos enterprise. Necesito proteger datos sensibles en reposo y en logs. Haz estos cambios:
+
+1. En `server/services/otp.ts`:
+   - ELIMINA todos los console.log y console.warn que impriman codigos OTP en texto plano
+   - Reemplazalos con logs que solo digan "OTP enviado exitosamente a [email_ofuscado]" donde email_ofuscado muestre solo los primeros 2 caracteres y el dominio (ej: "ma***@gmail.com")
+   - Aplica la misma ofuscacion para numeros de telefono en logs de WhatsApp
+
+2. En `server/services/twoFactor.ts`:
+   - Encripta los backup codes antes de guardarlos en la base de datos usando AES-256-GCM
+   - Crea una utilidad de encriptacion en `server/utils/encryption.ts` que:
+     * Use la variable de entorno ENCRYPTION_KEY (256 bits)
+     * Implemente encrypt(plaintext): string y decrypt(ciphertext): string
+     * Use IV aleatorio por cada encriptacion
+     * Incluya authentication tag
+   - Al verificar backup codes, desencripta primero antes de comparar
+   - Encripta tambien el campo twoFactorSecret antes de guardarlo en DB
+
+3. En `server/services/backup.ts`:
+   - EXCLUYE los campos sensibles del backup: passwordHash, twoFactorSecret, twoFactorBackupCodes, resetToken, resetTokenExpiry
+   - Solo incluye datos de negocio (productos, cotizaciones, clientes, etc.)
+   - Agrega un hash SHA-256 del contenido del backup como campo de integridad
+
+4. En `.env.example`:
+   - Agrega ENCRYPTION_KEY con instrucciones de como generar una clave de 256 bits
+
+5. En `server/utils/error-handler.ts`:
+   - NUNCA incluyas stack traces en la respuesta, ni siquiera en desarrollo
+   - Los stack traces solo deben ir a console.error del servidor
+   - Elimina la condicion `isDev` que expone stack y details al cliente
+
+IMPORTANTE: Las funciones de login, 2FA y recuperacion de contrasena deben seguir funcionando correctamente despues de estos cambios.
+```
+
+---
+
+## FASE 2: AUTH HARDENING
+
+### Prompt 2.1 - Session Management Robusto
+
+```
+Actua como un experto en autenticacion enterprise. Necesito mejorar el manejo de sesiones. Haz estos cambios:
+
+1. En `server/middleware/auth.ts`:
+   - Implementa idle timeout: si la sesion no ha tenido actividad en 30 minutos, invalidala y retorna 401
+   - Agrega un campo `lastActivityAt` que se actualice en cada request autenticado
+   - Modifica la validacion de sesion para verificar AMBOS: expiracion absoluta (7/30 dias) Y idle timeout (30 min)
+   - Al detectar sesion expirada por inactividad, retorna: { error: "Sesion expirada por inactividad", code: "SESSION_IDLE_TIMEOUT" }
+
+2. En `shared/schema.ts`:
+   - Agrega el campo `lastActivityAt` (timestamp) a la tabla `sessions`
+   - Agrega campo `ipAddress` (varchar 45) a la tabla sessions para tracking
+   - Agrega campo `userAgent` (text) a la tabla sessions
+
+3. En `server/routes.ts` (endpoint de login):
+   - Al crear una sesion, guarda la IP y user agent
+   - Implementa deteccion basica de cambio de IP: si la IP de la peticion actual difiere de la IP de creacion de sesion, registra un audit log con tipo "session_ip_change"
+
+4. Crea `server/services/session-cleanup.ts`:
+   - Implementa un job que se ejecute cada hora
+   - Elimine sesiones expiradas (por tiempo absoluto e idle timeout)
+   - Elimine sesiones de usuarios desactivados
+   - Registre la cantidad de sesiones limpiadas en console.log
+
+IMPORTANTE: El login con "recordarme" debe seguir funcionando (30 dias de expiracion absoluta), pero el idle timeout de 30 minutos aplica siempre. No rompas el flujo de autenticacion existente.
+```
+
+### Prompt 2.2 - Prevencion de Enumeracion de Cuentas
+
+```
+Actua como un experto en seguridad enterprise. Necesito prevenir la enumeracion de cuentas. Haz estos cambios:
+
+1. En `server/routes.ts`:
+   - En TODOS los endpoints de autenticacion (login, registro, forgot-password, verificacion), usa el MISMO mensaje de error generico para cuando el email no existe o la contrasena es incorrecta
+   - Login: "Credenciales invalidas" (no diferenciar entre "usuario no encontrado" y "contrasena incorrecta")
+   - Forgot password: SIEMPRE retorna 200 OK con "Si el email existe en nuestro sistema, recibiras instrucciones para restablecer tu contrasena" sin importar si el email existe o no
+   - Registro: Si el email ya existe, NO digas "Este email ya esta registrado". En su lugar retorna un error generico o envia un email al usuario existente notificandole que alguien intento registrarse con su email
+
+2. Asegurate de que el tiempo de respuesta sea CONSISTENTE:
+   - Para forgot-password, agrega un delay aleatorio de 100-500ms antes de responder, para que el tiempo de respuesta no revele si el email existe
+   - Para login, ejecuta bcrypt.compare() incluso si el usuario no existe (contra un hash dummy) para evitar timing attacks
+
+3. Elimina cualquier otro mensaje de error que diferencie entre "email existe" y "email no existe" en todo el servidor.
+
+Mensajes en espanol. No rompas funcionalidad existente.
+```
+
+### Prompt 2.3 - Validacion de File Uploads Segura
+
+```
+Actua como un experto en seguridad de archivos enterprise. Necesito reforzar la seguridad de subida de archivos. Haz estos cambios:
+
+1. Crea `server/utils/file-validator.ts` con las siguientes funciones:
+   - `validateMagicBytes(buffer: Buffer, expectedType: string): boolean` - Verifica los magic bytes reales del archivo, no solo el MIME type que envia el cliente
+     * JPEG: FF D8 FF
+     * PNG: 89 50 4E 47
+     * GIF: 47 49 46
+     * WebP: 52 49 46 46...57 45 42 50
+   - `sanitizeFilename(originalName: string): string` - Elimina caracteres especiales, path traversal (../, ..\), y limita longitud a 100 chars
+   - `validateFileSize(size: number, maxMB: number): boolean`
+   - `generateSafeFilename(extension: string): string` - Genera nombre aleatorio con UUID + extension validada
+
+2. En `server/routes.ts` (endpoint de upload de logo):
+   - Aplica validacion de magic bytes despues de que multer reciba el archivo
+   - Si falla, elimina el archivo temporal y retorna 400
+   - Usa `generateSafeFilename()` en lugar del timestamp actual
+   - Limita tamano a 2MB para logos
+   - Agrega header Content-Disposition: attachment cuando se sirvan archivos subidos
+
+3. En `server/routes/campaigns.ts`:
+   - Aplica la misma validacion de magic bytes
+   - Usa `generateSafeFilename()` para nombres de archivos
+   - Valida que las imagenes no excedan 5MB
+   - Agrega validacion de dimensiones maximas de imagen (4000x4000 px) usando el paquete `image-size`
+
+4. Agrega a `.gitignore`:
+   - uploads/
+   - public/campaigns/
+   - backups/
+
+Mensajes de error en espanol. No rompas la funcionalidad de subida existente.
+```
+
+---
+
+## FASE 3: ROBUSTEZ Y RESILIENCIA
+
+### Prompt 3.1 - Error Boundaries y Retry Logic en Frontend
+
+```
+Actua como un experto en React enterprise. Necesito hacer el frontend resiliente a fallos. Haz estos cambios:
+
+1. Crea `client/src/components/ErrorBoundary.tsx`:
+   - Implementa un class component ErrorBoundary que capture errores de renderizado
+   - Muestra una UI amigable en espanol con: icono de error, mensaje "Algo salio mal", boton "Reintentar" que recargue el componente
+   - Incluye un boton "Reportar problema" que copie el error al clipboard
+   - Log del error a console.error con contexto (componentStack)
+
+2. En `client/src/App.tsx`:
+   - Envuelve toda la aplicacion con ErrorBoundary
+   - Envuelve cada ruta/pagina individualmente con ErrorBoundary para que un error en una pagina no crashee toda la app
+
+3. En `client/src/lib/queryClient.ts`:
+   - Cambia `retry: false` a `retry: 3` en queries
+   - Agrega `retryDelay: (attemptIndex) => Math.min(1000 * 2 ** attemptIndex, 30000)` (backoff exponencial)
+   - Cambia `staleTime: Infinity` a `staleTime: 5 * 60 * 1000` (5 minutos) para que los datos se refresquen
+   - Agrega `refetchOnWindowFocus: true` para mantener datos actualizados
+   - Mantiene `retry: false` en mutations (no reintentar acciones de escritura)
+
+4. En `client/src/lib/queryClient.ts`:
+   - Agrega un handler global de errores para mutations que muestre toast de error con mensaje amigable
+   - Si el error es 401, redirige automaticamente a /login
+   - Si es 429, muestra "Demasiadas solicitudes, intenta de nuevo en unos minutos"
+   - Si es 500, muestra "Error del servidor, estamos trabajando en ello"
+
+IMPORTANTE: No cambies la logica de negocio del frontend. Solo agrega resiliencia.
+```
+
+### Prompt 3.2 - Refactorizacion de routes.ts (Modularizacion)
+
+```
+Actua como un arquitecto de software enterprise. El archivo `server/routes.ts` tiene mas de 2900 lineas y necesita ser modularizado. Haz esta refactorizacion:
+
+1. Divide `server/routes.ts` en los siguientes archivos de rutas separados en `server/routes/`:
+   - `server/routes/auth.ts` - Login, registro, logout, forgot-password, reset-password, verificacion OTP, 2FA
+   - `server/routes/distributors.ts` - CRUD de distribuidores, perfil, logo upload
+   - `server/routes/customers.ts` - CRUD de clientes
+   - `server/routes/products.ts` - CRUD de productos, categorias
+   - `server/routes/quotes.ts` - CRUD de cotizaciones, items de cotizacion, PDF generation
+   - `server/routes/orders.ts` - CRUD de ordenes de compra
+   - `server/routes/projects.ts` - CRUD de proyectos, actualizaciones
+   - `server/routes/admin.ts` - Backups, analytics, gestion de usuarios admin
+   - `server/routes/health.ts` - Health check y status
+
+2. Cada archivo de rutas debe:
+   - Exportar un Router de Express
+   - Importar solo las dependencias que necesita
+   - Mantener EXACTAMENTE la misma funcionalidad y URLs actuales
+   - Incluir sus propios middlewares (auth, rate limiting) por ruta
+
+3. El archivo `server/routes.ts` principal debe:
+   - Solo importar y montar los routers modulares
+   - Mantener las utilidades compartidas (sanitizeInput, pickAllowedFields) en `server/utils/sanitize.ts`
+   - No exceder 50 lineas
+
+4. Mueve las constantes de campos permitidos (ALLOWED_DISTRIBUTOR_FIELDS, etc.) a `server/utils/allowed-fields.ts`
+
+CRITICO:
+- NO cambies ninguna URL de API
+- NO cambies ninguna logica de negocio
+- Todas las rutas deben seguir funcionando exactamente igual
+- Verifica que login, CRUD de cotizaciones y descarga de PDF funcionen despues de la refactorizacion
+```
+
+### Prompt 3.3 - Transacciones en Base de Datos
+
+```
+Actua como un experto en bases de datos enterprise. Necesito agregar transacciones a operaciones criticas multi-paso. Haz estos cambios:
+
+1. Crea `server/utils/transaction.ts`:
+   - Implementa una utilidad `withTransaction<T>(callback: (tx: Transaction) => Promise<T>): Promise<T>` usando Drizzle ORM
+   - Debe hacer rollback automatico si el callback lanza una excepcion
+   - Debe logear el inicio y fin de cada transaccion
+
+2. Identifica y envuelve en transacciones las siguientes operaciones criticas:
+
+   a) Creacion de cotizacion con items: La creacion del quote y sus quoteItems debe ser atomica. Si falla la insercion de un item, todo se revierte.
+
+   b) Creacion de orden de compra con items: Mismo patron que cotizaciones.
+
+   c) Registro de usuario: La insercion del distribuidor y el envio del email de verificacion. Si falla el envio del email, no se debe crear el usuario (o marcar como pendiente de verificacion).
+
+   d) Enable/Disable 2FA: La actualizacion del secret 2FA y los backup codes debe ser atomica.
+
+   e) Backup creation: La insercion del registro de backup y la escritura del archivo deben ser consistentes.
+
+3. Asegurate de que en caso de error de transaccion:
+   - Se retorne un error HTTP 500 con mensaje "Error al procesar la operacion. Ningun cambio fue aplicado."
+   - Se logee el error completo en el servidor
+   - No se dejen datos parciales en la base de datos
+
+IMPORTANTE: No cambies la logica de negocio ni las respuestas exitosas. Solo agrega atomicidad a las operaciones.
+```
+
+---
+
+## FASE 4: OBSERVABILIDAD Y MONITOREO
+
+### Prompt 4.1 - Logging Estructurado
+
+```
+Actua como un experto en observabilidad enterprise. Necesito reemplazar todos los console.log con logging estructurado. Haz estos cambios:
+
+1. Instala `pino` y `pino-pretty` como dependencias
+2. Crea `server/utils/logger.ts`:
+   - Configura Pino con niveles: fatal, error, warn, info, debug, trace
+   - En desarrollo: usa pino-pretty para output legible
+   - En produccion: JSON estructurado
+   - Incluye campos base: service: "b2b-quote-system", environment, version (del package.json)
+   - Crea loggers con contexto: logger.child({ module: 'auth' }), logger.child({ module: 'quotes' }), etc.
+
+3. Reemplaza TODOS los console.log, console.error, console.warn en el directorio `server/` con el logger apropiado:
+   - console.log -> logger.info
+   - console.error -> logger.error
+   - console.warn -> logger.warn
+   - Para errores, incluye siempre: { err: error, context: 'descripcion' }
+
+4. En `server/index.ts`:
+   - Agrega middleware de request logging con Pino que registre:
+     * requestId (genera UUID por request)
+     * method, url, statusCode
+     * responseTime en ms
+     * IP del cliente (ofuscada en logs: primeros 2 octetos)
+   - Agrega el requestId como header X-Request-ID en la respuesta
+
+5. NUNCA logees:
+   - Passwords, tokens, OTP codes, API keys
+   - Datos personales completos (ofusca emails y telefonos)
+   - Bodies de request que contengan campos sensibles
+
+IMPORTANTE: No cambies ningun comportamiento funcional. Solo mejora el logging.
+```
+
+### Prompt 4.2 - Health Checks y Metricas
+
+```
+Actua como un experto en infraestructura enterprise. Necesito health checks completos y metricas basicas. Haz estos cambios:
+
+1. Mejora el endpoint GET `/api/health` existente en las rutas:
+   - Agrega verificacion de conexion a PostgreSQL (query simple: SELECT 1)
+   - Agrega verificacion de espacio en disco (para backups)
+   - Agrega verificacion de memoria del proceso
+   - Retorna status "healthy", "degraded" o "unhealthy"
+   - Formato: { status, checks: { database: { status, responseTime }, disk: { status, freeSpace }, memory: { status, usage } }, uptime, version }
+
+2. Crea un endpoint GET `/api/health/ready` (readiness check):
+   - Verifica que la base de datos este conectada y responda
+   - Verifica que las variables de entorno criticas esten configuradas
+   - Retorna 200 si todo esta listo, 503 si no
+
+3. Crea un endpoint GET `/api/health/live` (liveness check):
+   - Simple: si el servidor responde, retorna 200 { status: "alive" }
+   - Sin autenticacion requerida
+
+4. En `server/index.ts`:
+   - Agrega un middleware que cuente requests por endpoint y status code
+   - Almacena las metricas en memoria (Map simple)
+   - Crea endpoint GET `/api/admin/metrics` (solo accesible por superadmin) que retorne:
+     * Total requests, requests por minuto
+     * Distribucion de status codes
+     * Top 10 endpoints mas lentos (promedio responseTime)
+     * Memoria usada del proceso
+     * Uptime
+
+Los endpoints /api/health/live y /api/health/ready NO deben requerir autenticacion. El de /api/admin/metrics SI.
+```
+
+---
+
+## FASE 5: VALIDACION DE DATOS
+
+### Prompt 5.1 - Schemas Zod Completos
+
+```
+Actua como un experto en validacion de datos enterprise. Necesito schemas de validacion completos con Zod para todas las entradas de la API. Haz estos cambios:
+
+1. Crea `server/validators/` con estos archivos:
+
+   a) `server/validators/auth.ts`:
+      - loginSchema: email (email valido, max 255), password (min 8, max 128)
+      - registerSchema: email, password (min 8, max 128, al menos 1 mayuscula, 1 numero, 1 especial), name (min 2, max 100), phone (patron mexicano +52, 10 digitos)
+      - forgotPasswordSchema: email
+      - resetPasswordSchema: token (UUID), newPassword (mismas reglas que register)
+      - verifyOtpSchema: email, code (exactamente 6 digitos)
+
+   b) `server/validators/customers.ts`:
+      - createCustomerSchema: name (max 200), email (max 255), phone (max 20), rfc (patron mexicano: 12-13 chars alfanumericos), company (max 200), address (max 500)
+      - updateCustomerSchema: mismos campos pero todos opcionales con .partial()
+
+   c) `server/validators/quotes.ts`:
+      - createQuoteSchema: customerId (numero positivo), items (array min 1, max 100), cada item con: productId (numero positivo), quantity (numero positivo, max 999999), notes (max 1000, opcional)
+      - updateQuoteSchema: status (enum de estados validos), notes (max 2000, opcional)
+
+   d) `server/validators/products.ts`:
+      - createProductSchema: sku (max 50, alfanumerico), name (max 200), description (max 2000), listPriceUsd (numero positivo, max 2 decimales), categoryId (numero positivo), unit (max 20)
+      - updateProductSchema: .partial() del create
+
+2. En cada archivo de rutas, aplica el schema correspondiente con un middleware de validacion:
+   - Crea `server/middleware/validate.ts` que reciba un schema Zod y retorne middleware Express
+   - Si la validacion falla, retorna 400 con los errores formateados en espanol
+   - Sanitiza strings con .trim() automaticamente
+
+3. Aplica estos schemas a TODAS las rutas POST y PATCH existentes.
+
+IMPORTANTE: No cambies ninguna logica de negocio. Solo agrega validacion de entrada. Si algun campo actualmente acepta valores que el nuevo schema rechazaria, ajusta el schema para ser compatible con datos existentes.
+```
+
+---
+
+## FASE 6: DEPLOYMENT Y PRODUCCION
+
+### Prompt 6.1 - Configuracion de Produccion PM2
+
+```
+Actua como un experto en deployment enterprise. Necesito preparar la app para produccion robusta. Haz estos cambios:
+
+1. En `ecosystem.config.js`:
+   - Configura cluster mode con instances: "max" para usar todos los CPU cores
+   - max_memory_restart: '512M' (por instancia)
+   - Agrega restart_delay: 5000, max_restarts: 10, min_uptime: 10000
+   - Configura log rotation: max_size: "10M", retain: 5
+   - Agrega env_production con NODE_ENV: "production"
+   - Agrega graceful shutdown con kill_timeout: 5000
+
+2. En `server/index.ts`:
+   - Implementa graceful shutdown: al recibir SIGTERM/SIGINT:
+     * Deja de aceptar nuevas conexiones
+     * Espera a que las conexiones activas terminen (max 10 segundos)
+     * Cierra la conexion a la base de datos limpiamente
+     * Log "Server shutting down gracefully..."
+     * Cierra los cleanup jobs (cron, intervals)
+
+3. Crea `server/utils/env-validator.ts` (mejora del existente):
+   - Al iniciar la app, valida que TODAS las variables de entorno requeridas existan
+   - Variables requeridas: DATABASE_URL, SESSION_SECRET
+   - Variables opcionales con fallback: PORT (5000), NODE_ENV (development)
+   - Si falta alguna variable requerida, la app NO debe iniciar y debe mostrar claramente cual falta
+   - Valida formato de DATABASE_URL (debe ser postgresql://...)
+
+4. Agrega API versioning preparatorio:
+   - Monta todas las rutas actuales bajo `/api/v1/` ADEMAS de `/api/` para backward compatibility
+   - Agrega un header `API-Version: v1` en todas las respuestas
+   - Documenta con comentario que `/api/` sin version se deprecara en el futuro
+
+No rompas ninguna URL existente. Las rutas `/api/...` deben seguir funcionando.
+```
+
+---
+
+## FASE 7: TESTING
+
+### Prompt 7.1 - Tests de Seguridad e Integracion
+
+```
+Actua como un experto en testing enterprise. Necesito tests automatizados para las funcionalidades criticas. Haz estos cambios:
+
+1. Instala las dependencias: vitest, supertest, @types/supertest
+
+2. Crea `server/__tests__/auth.test.ts`:
+   - Test: Login con credenciales correctas retorna 200 y cookie de sesion
+   - Test: Login con credenciales incorrectas retorna 401 con mensaje generico
+   - Test: Login con email inexistente retorna 401 con MISMO mensaje generico (anti-enumeracion)
+   - Test: Rate limiting bloquea despues de N intentos fallidos
+   - Test: Rutas protegidas retornan 401 sin sesion
+   - Test: Logout invalida la sesion correctamente
+
+3. Crea `server/__tests__/validation.test.ts`:
+   - Test: Email invalido rechazado en registro
+   - Test: Password debil rechazado (sin mayusculas, sin numeros, muy corto)
+   - Test: Campos con longitud excesiva rechazados
+   - Test: SQL injection en campos de texto sanitizado
+   - Test: XSS en campos de texto sanitizado
+   - Test: Prototype pollution en body rechazado
+
+4. Crea `server/__tests__/quotes.test.ts`:
+   - Test: Crear cotizacion con items validos
+   - Test: Crear cotizacion sin items falla
+   - Test: Crear cotizacion con productId inexistente falla
+   - Test: Calculos de precio (descuento, IVA) son correctos
+   - Test: Solo el creador puede ver/editar su cotizacion
+
+5. Configura `vitest.config.ts` en la raiz:
+   - Apunta a los archivos de test del servidor
+   - Configura timeout de 10 segundos
+   - Agrega script en package.json: "test": "vitest run", "test:watch": "vitest"
+
+6. Agrega un test de health check que verifique que `/api/health` retorna status correcto.
+
+IMPORTANTE: Usa una base de datos de test separada si es posible (variable TEST_DATABASE_URL), o usa mocks para la base de datos. Los tests no deben modificar datos de produccion.
+```
+
+---
+
+## NOTAS DE USO
+
+### Orden recomendado de ejecucion:
+1. **Fase 1** (Seguridad Critica) - Ejecutar los 4 prompts en orden
+2. **Fase 2** (Auth Hardening) - Ejecutar los 3 prompts en orden
+3. **Fase 3** (Robustez) - Ejecutar los 3 prompts en orden
+4. **Fase 4** (Observabilidad) - Ejecutar los 2 prompts en orden
+5. **Fase 5** (Validacion) - Ejecutar el prompt
+6. **Fase 6** (Deployment) - Ejecutar el prompt
+7. **Fase 7** (Testing) - Ejecutar el prompt al final
+
+### Despues de cada prompt:
+- Verifica que la app compile sin errores
+- Verifica que el login funcione
+- Verifica que las operaciones CRUD basicas funcionen
+- Revisa los logs del servidor para errores
+
+### Si un prompt falla:
+- Pide a Replit que revise los errores de compilacion
+- Indica "Revisa los errores de la ultima modificacion y corrigelos sin cambiar la intencion original del cambio"

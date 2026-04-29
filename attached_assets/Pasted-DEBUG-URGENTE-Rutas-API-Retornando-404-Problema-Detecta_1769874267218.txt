@@ -1,0 +1,253 @@
+DEBUG URGENTE - Rutas API Retornando 404
+
+## Problema Detectado
+
+Ejecuté esta prueba en el navegador:
+```javascript
+fetch('/api/users').then(r => console.log(r.status))        // → 404 ❌
+fetch('/api/orders').then(r => console.log(r.status))       // → 404 ❌
+fetch('/api/distributors').then(r => console.log(r.status)) // → 404 ❌
+fetch('/api/send-code', {method:'POST'}).then(r => console.log(r.status)) // → 404 ❌ CRÍTICO
+
+// Estos SÍ funcionan:
+fetch('/api/products').then(r => console.log(r.status))     // → 401 ✅
+fetch('/api/quotes').then(r => console.log(r.status))       // → 401 ✅
+fetch('/api/customers').then(r => console.log(r.status))    // → 401 ✅
+```
+
+**⚠️ CRÍTICO:** `/api/send-code` devuelve 404, lo que significa que **EL LOGIN ESTÁ ROTO**.
+
+---
+
+## PASO 1: Verificar estructura de archivos
+
+Ejecuta en terminal:
+```bash
+ls -la server/routes/
+```
+
+Deberías ver estos archivos:
+```
+auth.ts         ← Debe existir (contiene /api/send-code)
+users.ts        ← Debe existir
+orders.ts       ← Debe existir
+distributors.ts ← Debe existir
+products.ts     ← Existe (funciona)
+quotes.ts       ← Existe (funciona)
+customers.ts    ← Existe (funciona)
+```
+
+---
+
+## PASO 2: Verificar contenido de server/index.ts
+
+Busca estas líneas:
+```typescript
+// ¿Están importadas TODAS las rutas?
+import authRouter from './routes/auth';
+import productsRouter from './routes/products';
+import usersRouter from './routes/users';
+import ordersRouter from './routes/orders';
+import distributorsRouter from './routes/distributors';
+import quotesRouter from './routes/quotes';
+import customersRouter from './routes/customers';
+
+// ¿Están REGISTRADAS todas las rutas?
+app.use(authRouter);        // ← SIN ESTO, /api/send-code no funciona
+app.use(productsRouter);
+app.use(usersRouter);       // ← SIN ESTO, /api/users da 404
+app.use(ordersRouter);      // ← SIN ESTO, /api/orders da 404
+app.use(distributorsRouter);// ← SIN ESTO, /api/distributors da 404
+app.use(quotesRouter);
+app.use(customersRouter);
+```
+
+---
+
+## PASO 3: Verificar que auth.ts tiene la ruta correcta
+
+En `server/routes/auth.ts`, busca:
+```typescript
+// La ruta debe ser exactamente '/api/send-code'
+router.post('/api/send-code', async (req, res) => {
+  // código...
+});
+
+// O si usas prefijo en index.ts:
+// app.use('/api', authRouter);
+// Entonces la ruta en auth.ts sería:
+router.post('/send-code', async (req, res) => {
+  // código...
+});
+```
+
+---
+
+## PASO 4: Verificar orden de rutas en index.ts
+
+**MUY IMPORTANTE:** Las rutas API deben ir ANTES del catch-all del SPA:
+
+```typescript
+// ✅ CORRECTO - API primero
+app.use(authRouter);
+app.use(productsRouter);
+app.use(usersRouter);
+app.use(ordersRouter);
+app.use(distributorsRouter);
+
+// El catch-all del SPA debe ir AL FINAL
+app.get('*', (req, res) => {
+  res.sendFile('index.html');
+});
+
+// ❌ INCORRECTO - Si el catch-all va primero, captura todo
+app.get('*', (req, res) => res.sendFile('index.html')); // ← MALO
+app.use(authRouter); // ← Nunca se ejecuta
+```
+
+---
+
+## PASO 5: Crear rutas faltantes (si no existen)
+
+### Si `server/routes/users.ts` NO existe, créalo:
+```typescript
+import { Router } from 'express';
+import { requireAuth, requireRole } from '../middleware/auth';
+import { storage } from '../storage';
+
+const router = Router();
+
+router.get('/api/users', requireAuth, requireRole(['admin', 'superadmin']), async (req, res) => {
+  try {
+    const users = await storage.getUsers();
+    res.json(users);
+  } catch (error) {
+    res.status(500).json({ error: 'Error al obtener usuarios' });
+  }
+});
+
+export default router;
+```
+
+### Si `server/routes/orders.ts` NO existe, créalo:
+```typescript
+import { Router } from 'express';
+import { requireAuth } from '../middleware/auth';
+import { storage } from '../storage';
+
+const router = Router();
+
+router.get('/api/orders', requireAuth, async (req, res) => {
+  try {
+    const orders = await storage.getOrders(req.user.role === 'distributor' ? req.user.userId : undefined);
+    res.json(orders);
+  } catch (error) {
+    res.status(500).json({ error: 'Error al obtener órdenes' });
+  }
+});
+
+export default router;
+```
+
+### Si `server/routes/distributors.ts` NO existe, créalo:
+```typescript
+import { Router } from 'express';
+import { requireAuth, requireRole } from '../middleware/auth';
+import { storage } from '../storage';
+
+const router = Router();
+
+router.get('/api/distributors', requireAuth, requireRole(['admin', 'superadmin']), async (req, res) => {
+  try {
+    const distributors = await storage.getDistributors();
+    res.json(distributors);
+  } catch (error) {
+    res.status(500).json({ error: 'Error al obtener distribuidores' });
+  }
+});
+
+export default router;
+```
+
+---
+
+## PASO 6: Registrar rutas en index.ts
+
+Agregar al archivo `server/index.ts`:
+```typescript
+// IMPORTAR (al inicio del archivo)
+import usersRouter from './routes/users';
+import ordersRouter from './routes/orders';
+import distributorsRouter from './routes/distributors';
+
+// REGISTRAR (después de app.use(helmet()) y antes del catch-all)
+app.use(usersRouter);
+app.use(ordersRouter);
+app.use(distributorsRouter);
+```
+
+---
+
+## PASO 7: Reiniciar servidor
+
+```bash
+npm run dev
+# O si usas otro comando:
+npm start
+```
+
+---
+
+## PASO 8: Verificar en navegador
+
+Abre la consola del navegador (F12) y ejecuta:
+```javascript
+// Todos deben devolver 401 (no 404):
+fetch('/api/users').then(r => console.log('users:', r.status));
+fetch('/api/orders').then(r => console.log('orders:', r.status));
+fetch('/api/distributors').then(r => console.log('distributors:', r.status));
+
+// Este debe devolver 200 o 400 (no 404):
+fetch('/api/send-code', {
+  method: 'POST',
+  headers: {'Content-Type': 'application/json'},
+  body: JSON.stringify({email: 'test@test.com'})
+}).then(r => console.log('send-code:', r.status));
+```
+
+### Resultados esperados:
+```
+users: 401        ← Protegido correctamente
+orders: 401       ← Protegido correctamente
+distributors: 401 ← Protegido correctamente
+send-code: 200    ← Ruta de login funcionando (o 400 si email inválido)
+```
+
+---
+
+## Resumen de cambios necesarios
+
+| Archivo | Acción |
+|---------|--------|
+| `server/routes/users.ts` | Crear si no existe |
+| `server/routes/orders.ts` | Crear si no existe |
+| `server/routes/distributors.ts` | Crear si no existe |
+| `server/index.ts` | Importar y registrar las 3 rutas |
+| `server/index.ts` | Verificar que rutas API van ANTES del catch-all |
+| Terminal | Reiniciar servidor |
+
+---
+
+## Si después de todo sigue dando 404:
+
+Agrega este debug temporal en `server/index.ts`:
+```typescript
+// Debug: ver todas las rutas registradas
+app._router.stack.forEach((r) => {
+  if (r.route && r.route.path) {
+    console.log('Ruta registrada:', r.route.methods, r.route.path);
+  }
+});
+```
+
+Esto mostrará en la consola qué rutas tiene Express registradas.

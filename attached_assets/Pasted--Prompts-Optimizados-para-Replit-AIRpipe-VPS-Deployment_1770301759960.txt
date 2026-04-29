@@ -1,0 +1,236 @@
+# Prompts Optimizados para Replit - AIRpipe VPS Deployment
+
+## Diagnóstico del Problema
+
+**Error detectado:** `POST /api/auth/login` devuelve **503 Service Unavailable**
+**Causa raíz:** El backend no está preparado para ejecutarse en VPS externo (Hostinger) detrás de Nginx reverse proxy.
+
+---
+
+## PROMPT 1: Configuración para VPS Externo (PRIORITARIO)
+
+```
+PROBLEMA: Mi app falla con 503 en VPS Hostinger. El frontend carga pero /api/auth/login devuelve HTML en lugar de JSON.
+
+REQUERIDO:
+1. En server/index.ts, agregar soporte para trust proxy cuando esté detrás de Nginx:
+   - Si TRUST_PROXY=1, habilitar app.set('trust proxy', 1)
+   - Agregar CORS para el dominio externo (APP_URL desde .env)
+
+2. En server/routes.ts, configurar las cookies de sesión para funcionar con HTTPS externo:
+   - secure: true cuando NODE_ENV=production
+   - sameSite: 'lax'
+   - domain: opcional desde APP_DOMAIN en .env
+
+3. Crear archivo ecosystem.config.js para PM2:
+   module.exports = {
+     apps: [{
+       name: 'airpipe',
+       script: 'dist/index.cjs',
+       env_production: {
+         NODE_ENV: 'production',
+         PORT: 5000
+       }
+     }]
+   }
+
+4. Actualizar .env.example con APP_URL y TRUST_PROXY
+```
+
+---
+
+## PROMPT 2: Eliminar Dependencias Específicas de Replit
+
+```
+PROBLEMA: Los plugins de Replit causan errores en entornos externos.
+
+REQUERIDO:
+1. En vite.config.ts, hacer los plugins de Replit completamente opcionales:
+   - @replit/vite-plugin-cartographer
+   - @replit/vite-plugin-dev-banner
+   - @replit/vite-plugin-runtime-error-modal
+
+   Solo cargarlos si process.env.REPL_ID existe.
+
+2. En package.json, mover estas 3 dependencias de devDependencies a optionalDependencies
+
+3. En script/build.ts, agregar try-catch al cargar plugins opcionales
+
+4. Probar que npm run build funcione sin errores cuando REPL_ID no existe
+```
+
+---
+
+## PROMPT 3: Script de Despliegue Automático
+
+```
+CREAR archivo deploy/hostinger-setup.sh con:
+
+#!/bin/bash
+# Setup para VPS Hostinger
+
+# 1. Verificar Node.js 20+
+node -v || { echo "Instalar Node.js 20+"; exit 1; }
+
+# 2. Instalar dependencias
+npm ci --production=false
+
+# 3. Build
+npm run build
+
+# 4. Verificar que dist/ existe
+[ -d "dist" ] && [ -f "dist/index.cjs" ] || { echo "Build failed"; exit 1; }
+
+# 5. Instalar PM2 global si no existe
+which pm2 || npm install -g pm2
+
+# 6. Iniciar/reiniciar con PM2
+pm2 delete airpipe 2>/dev/null
+pm2 start ecosystem.config.js --env production
+pm2 save
+
+echo "Deploy completado. Verificar con: pm2 logs airpipe"
+```
+
+---
+
+## PROMPT 4: Configuración Nginx (Referencia)
+
+```
+CREAR archivo deploy/nginx.conf.example con configuración para Hostinger:
+
+server {
+    listen 80;
+    server_name proairpipe.mx www.proairpipe.mx;
+    return 301 https://$server_name$request_uri;
+}
+
+server {
+    listen 443 ssl http2;
+    server_name proairpipe.mx www.proairpipe.mx;
+
+    # SSL (Hostinger lo maneja)
+
+    location / {
+        proxy_pass http://127.0.0.1:5000;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection 'upgrade';
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_cache_bypass $http_upgrade;
+    }
+}
+
+NOTA: Incluir instrucciones de cómo aplicar en Hostinger VPS
+```
+
+---
+
+## PROMPT 5: Health Check Endpoint
+
+```
+PROBLEMA: No hay forma de verificar si el backend está funcionando.
+
+AGREGAR en server/routes.ts:
+
+app.get('/api/health', (req, res) => {
+  res.json({
+    status: 'ok',
+    timestamp: new Date().toISOString(),
+    env: process.env.NODE_ENV,
+    version: process.env.npm_package_version || '1.0.0'
+  });
+});
+
+app.get('/api/health/db', async (req, res) => {
+  try {
+    await db.execute(sql`SELECT 1`);
+    res.json({ status: 'ok', database: 'connected' });
+  } catch (error) {
+    res.status(503).json({ status: 'error', database: 'disconnected' });
+  }
+});
+
+Esto permite verificar: curl https://proairpipe.mx/api/health
+```
+
+---
+
+## PROMPT 6: Variables de Entorno para Producción
+
+```
+Actualizar .env.example agregando sección HOSTINGER/VPS:
+
+# ===========================================
+# VPS/HOSTINGER ESPECÍFICO
+# ===========================================
+
+# URL pública de la aplicación (SIN slash final)
+APP_URL=https://proairpipe.mx
+
+# Habilitar trust proxy (1 = detrás de Nginx/reverse proxy)
+TRUST_PROXY=1
+
+# Dominio para cookies (opcional, sin https://)
+# APP_DOMAIN=proairpipe.mx
+
+# Puerto interno (Nginx hace proxy a este puerto)
+PORT=5000
+```
+
+---
+
+## PROMPT 7: Logging Mejorado para Debugging
+
+```
+PROBLEMA: No hay logs suficientes para diagnosticar errores en producción.
+
+EN server/index.ts agregar al inicio:
+
+console.log('=== AIRpipe Server Starting ===');
+console.log('NODE_ENV:', process.env.NODE_ENV);
+console.log('PORT:', process.env.PORT);
+console.log('DATABASE_URL:', process.env.DATABASE_URL ? '[SET]' : '[NOT SET]');
+console.log('TRUST_PROXY:', process.env.TRUST_PROXY);
+console.log('APP_URL:', process.env.APP_URL);
+console.log('================================');
+
+EN cada catch de rutas de autenticación, agregar:
+console.error('[AUTH ERROR]', error.message, error.stack);
+```
+
+---
+
+## Orden de Ejecución Recomendado
+
+1. **PROMPT 1** - Trust proxy y CORS (soluciona el 503)
+2. **PROMPT 5** - Health check (para verificar)
+3. **PROMPT 6** - Variables de entorno
+4. **PROMPT 7** - Logging
+5. **PROMPT 2** - Limpiar plugins de Replit
+6. **PROMPT 3** - Script de deploy
+7. **PROMPT 4** - Referencia Nginx
+
+---
+
+## Verificación Post-Despliegue
+
+```bash
+# 1. Verificar que el servidor responde
+curl -I https://proairpipe.mx/api/health
+
+# 2. Verificar conexión a BD
+curl https://proairpipe.mx/api/health/db
+
+# 3. Probar login (debe devolver JSON, no HTML)
+curl -X POST https://proairpipe.mx/api/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"email":"test@test.com","password":"test"}' \
+  -v
+
+# 4. Ver logs de PM2
+pm2 logs airpipe --lines 50
+```

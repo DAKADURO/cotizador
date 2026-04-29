@@ -1,0 +1,181 @@
+ 🎯 CORRECCIÓN V8 - CON ARCHIVOS CORRECTOS
+
+## PROBLEMA CRÍTICO IDENTIFICADO
+
+Aunque `OPENAI_API_KEY` está configurado como `sk-proj-...`, el servidor sigue devolviendo error con `_DUMMY_API_KEY_`. Esto significa que hay código hardcodeado que NO lee el secret.
+
+---
+
+## ❌ ISSUE 1: API KEY NO SE LEE DEL SECRET
+
+### Diagnóstico:
+```bash
+# Secret configurado:
+echo $OPENAI_API_KEY  # Muestra: sk-proj-mPW1hm1...
+
+# Pero la API responde:
+curl -X POST /api/chat -d '{"message":"test"}'
+# Error: "401 Incorrect API key provided: _DUMMY_A***KEY_"
+```
+
+### Solución:
+**Buscar en el servidor** donde está hardcodeado `_DUMMY_API_KEY_`:
+
+```bash
+grep -r "DUMMY" server/
+grep -r "apiKey" server/
+```
+
+**Archivo probable**: `server/services/openai.ts` o `server/routes/chat.ts`
+
+**Cambiar de:**
+```typescript
+const apiKey = "_DUMMY_API_KEY_";
+// o
+const apiKey = process.env.AI_INTEGRATIONS_OPENAI_API_KEY;
+```
+
+**A:**
+```typescript
+const apiKey = process.env.OPENAI_API_KEY || process.env.AI_INTEGRATIONS_OPENAI_API_KEY;
+
+if (!apiKey || apiKey.includes('DUMMY')) {
+  throw new Error('OPENAI_API_KEY not configured in Secrets');
+}
+```
+
+---
+
+## ❌ ISSUE 2: /admin/categorias MUESTRA PÁGINA EN BLANCO
+
+### Diagnóstico:
+El archivo `categories.tsx` existe pero la ruta NO lo renderiza.
+
+### Solución:
+**Verificar en el router** (probablemente `client/src/App.tsx` o `client/src/routes.tsx`):
+
+```bash
+grep -n "categorias" client/src/
+```
+
+**Asegurar que exista:**
+```tsx
+import Categories from './pages/categories';
+// o
+import Categories from './pages/admin/categories';
+
+<Route path="/admin/categorias" element={<Categories />} />
+```
+
+**Si la ruta existe pero no renderiza**, verificar que el componente exporte correctamente:
+```tsx
+// En categories.tsx debe haber:
+export default function Categories() {
+  // ...
+}
+```
+
+---
+
+## ❌ ISSUE 3: TABS PRE-COTIZACIÓN Y CHAT VACÍOS
+
+### Diagnóstico:
+En `client/src/pages/assistant/index.tsx` los TabsContent están vacíos.
+
+### Solución:
+**Editar** `client/src/pages/assistant/index.tsx`
+
+Buscar la estructura de Tabs y verificar que tenga contenido:
+
+```tsx
+<Tabs defaultValue="sizing">
+  <TabsList>
+    <TabsTrigger value="sizing">Dimensionamiento</TabsTrigger>
+    <TabsTrigger value="prequote">Pre-Cotización</TabsTrigger>
+    <TabsTrigger value="chat">Chat IA</TabsTrigger>
+  </TabsList>
+
+  <TabsContent value="sizing">
+    {/* Ya tiene contenido - OK */}
+  </TabsContent>
+
+  {/* AGREGAR CONTENIDO AQUÍ: */}
+  <TabsContent value="prequote">
+    <div className="p-6 border rounded-lg">
+      <h2 className="text-2xl font-bold mb-4">Pre-Cotización Rápida</h2>
+      <div className="space-y-4">
+        <div>
+          <label className="block mb-2 font-medium">Diámetro Nominal</label>
+          <select className="w-full p-3 border rounded">
+            <option value="">Seleccionar...</option>
+            <option value="DN20">DN20</option>
+            <option value="DN25">DN25</option>
+            <option value="DN32">DN32</option>
+            <option value="DN40">DN40</option>
+            <option value="DN50">DN50</option>
+            <option value="DN63">DN63</option>
+          </select>
+        </div>
+        <div>
+          <label className="block mb-2 font-medium">Longitud (metros)</label>
+          <input type="number" placeholder="Ej: 100" className="w-full p-3 border rounded" />
+        </div>
+        <button className="w-full bg-blue-600 text-white py-3 rounded">
+          Buscar Productos
+        </button>
+      </div>
+    </div>
+  </TabsContent>
+
+  <TabsContent value="chat">
+    <div className="p-6 border rounded-lg">
+      <h2 className="text-2xl font-bold mb-4">Chat con IA</h2>
+      <div className="h-64 border rounded p-4 mb-4 bg-gray-50">
+        <p className="text-gray-400">Escribe tu consulta...</p>
+      </div>
+      <div className="flex gap-2">
+        <input placeholder="¿Qué tubería necesito?" className="flex-1 p-3 border rounded" />
+        <button className="bg-blue-600 text-white px-6 py-3 rounded">Enviar</button>
+      </div>
+    </div>
+  </TabsContent>
+</Tabs>
+```
+
+---
+
+## 🔧 COMANDOS DE VERIFICACIÓN
+
+Ejecutar estos comandos para encontrar los problemas:
+
+```bash
+# 1. Buscar donde está _DUMMY_API_KEY_
+grep -rn "DUMMY" server/
+
+# 2. Buscar como se lee la API key
+grep -rn "OPENAI" server/
+
+# 3. Verificar ruta de categorías
+grep -rn "categorias" client/src/
+
+# 4. Ver contenido de TabsContent en assistant
+grep -A5 "TabsContent" client/src/pages/assistant/index.tsx
+```
+
+---
+
+## ✅ DESPUÉS DE LOS CAMBIOS
+
+1. **Rebuild**: `npm run build`
+2. **Restart**: Stop y Run el servidor
+3. **Test**:
+   - `curl -X POST https://airpipe.replit.app/api/chat -H "Content-Type: application/json" -d '{"message":"test"}'`
+   - Navegar a `/admin/categorias`
+   - Navegar a `/asistente` y click en tabs
+
+---
+
+**Fecha**: 3 Feb 2026
+**Archivos correctos confirmados por Replit**:
+- `categories.tsx` (no CategoryManager.tsx)
+- `client/src/pages/assistant/index.tsx` (no FieldAssistant.tsx)

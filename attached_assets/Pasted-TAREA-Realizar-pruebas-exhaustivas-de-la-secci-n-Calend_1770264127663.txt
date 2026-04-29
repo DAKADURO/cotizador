@@ -1,0 +1,151 @@
+TAREA: Realizar pruebas exhaustivas de la sección Calendario y corregir TODOS los errores encontrados.
+
+=== FASE 1: PRUEBAS DE CREACIÓN DE EVENTOS ===
+
+Prueba y corrige cada escenario:
+
+1. Evento simple (todo el día):
+   - Título: "Prueba Todo el Día"
+   - Todo el día: ON
+   - Fecha inicio: hoy
+   - Fecha fin: mañana
+   - Contexto: Personal
+   → Debe crear sin error
+
+2. Evento con hora específica:
+   - Título: "Reunión de Prueba"
+   - Todo el día: OFF
+   - Fecha inicio: hoy, 10:00 AM
+   - Fecha fin: hoy, 11:30 AM
+   - Contexto: Negocio
+   - Ubicación: "Oficina"
+   - Descripción: "Descripción de prueba"
+   → Debe crear sin error
+
+3. Evento multi-día con horas:
+   - Fecha inicio: 17/02/2026, 08:00 AM
+   - Fecha fin: 20/02/2026, 06:00 PM
+   → Debe crear sin error
+
+4. Evento recurrente:
+   - Repetir: Diario / Semanal / Mensual
+   → Debe crear serie de eventos
+
+5. Casos de error que DEBEN fallar con mensaje claro:
+   - Sin título → "El título es requerido"
+   - Fecha fin antes de fecha inicio → "La fecha fin debe ser posterior"
+   - Todo el día OFF sin horas → "Las horas son requeridas"
+   - Título muy largo (>255 chars) → "El título es muy largo"
+
+=== FASE 2: PRUEBAS DE EDICIÓN ===
+
+1. Editar título de evento existente
+2. Cambiar fechas de evento
+3. Convertir evento normal a todo el día
+4. Convertir evento todo el día a horario específico
+5. Cambiar contexto (Personal → Negocio → Familia)
+
+=== FASE 3: PRUEBAS DE ELIMINACIÓN ===
+
+1. Eliminar evento simple
+2. Eliminar evento de serie recurrente:
+   - Solo este evento
+   - Todos los eventos futuros
+   - Toda la serie
+
+=== FASE 4: PRUEBAS DE VISUALIZACIÓN ===
+
+1. Vista Mes: eventos se muestran correctamente
+2. Vista Semana: eventos con hora correcta
+3. Vista Día: eventos ordenados por hora
+4. Vista Agenda: lista de próximos eventos
+5. Filtro por contexto (Negocio/Personal/Familia)
+
+=== FASE 5: PRUEBAS DE iCALENDAR ===
+
+1. Exportar calendario:
+   - GET /api/calendar/export/ical
+   - Debe descargar archivo .ics válido
+   - Verificar que contiene todos los eventos
+
+2. Importar archivo .ics:
+   - Archivo pequeño (<10 eventos)
+   - Archivo mediano (50-100 eventos)
+   - Archivo grande (>1MB) → debe mostrar error de tamaño
+   - Archivo inválido (no .ics) → debe mostrar error de formato
+
+=== FASE 6: PRUEBAS DE GOOGLE CALENDAR ===
+
+1. Conectar cuenta Google:
+   - Botón "Conectar Google Calendar"
+   - Redirige a OAuth de Google
+   - Callback guarda tokens correctamente
+
+2. Sincronizar desde Google:
+   - Importar eventos de Google Calendar
+   - No duplicar eventos ya importados
+   - Actualizar eventos modificados
+
+3. Sincronizar hacia Google:
+   - Exportar evento local a Google
+   - Actualizar googleEventId en BD
+
+4. Desconectar cuenta Google:
+   - Eliminar tokens
+   - No eliminar eventos ya sincronizados
+
+=== FASE 7: PRUEBAS DE RENDIMIENTO ===
+
+1. Cargar calendario con 100+ eventos
+2. Navegación fluida entre meses
+3. No memory leaks al cambiar vistas
+
+=== FASE 8: CORRECCIONES REQUERIDAS ===
+
+Para CADA error encontrado:
+
+1. Identifica el archivo y línea del error
+2. Muestra el código actual problemático
+3. Muestra el código corregido
+4. Explica por qué la corrección funciona
+
+Estructura tu respuesta así:
+
+### ERROR 1: [Descripción]
+**Archivo:** server/routes.ts línea XX
+**Problema:** [Explicación]
+**Código actual:**
+```typescript
+// código problemático
+```
+**Código corregido:**
+```typescript
+// código arreglado
+```
+**Razón:** [Por qué funciona]
+
+---
+
+### CHECKLIST FINAL
+
+Al terminar, confirma que TODOS estos casos funcionan:
+
+[ ] Crear evento todo el día
+[ ] Crear evento con hora específica
+[ ] Crear evento multi-día
+[ ] Crear evento recurrente
+[ ] Editar evento existente
+[ ] Eliminar evento
+[ ] Filtrar por contexto
+[ ] Vista mes funciona
+[ ] Vista semana funciona
+[ ] Vista día funciona
+[ ] Vista agenda funciona
+[ ] Exportar a .ics
+[ ] Importar desde .ics
+[ ] Conectar Google Calendar
+[ ] Sincronizar desde Google
+[ ] Sincronizar hacia Google
+[ ] Manejo de errores claro para el usuario
+
+Implementa TODAS las correcciones necesarias y muestra el código final.

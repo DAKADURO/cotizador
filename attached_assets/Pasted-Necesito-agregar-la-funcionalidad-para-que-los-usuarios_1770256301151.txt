@@ -1,0 +1,72 @@
+Necesito agregar la funcionalidad para que los usuarios con rol "superadmin" puedan eliminar cotizaciones (quotes) desde el panel de administración.
+
+REQUERIMIENTOS:
+
+1. BACKEND - Crear endpoint DELETE /api/quotes/:id en server/routes.ts:
+   - Solo permitir acceso a usuarios con role === "superadmin"
+   - Antes de eliminar la cotización, eliminar todos los quote_items asociados
+   - Usar transacción para asegurar integridad
+   - Registrar la acción en audit_logs
+   - Retornar mensaje de éxito o error apropiado
+
+Ejemplo de implementación:
+```typescript
+app.delete("/api/quotes/:id", authMiddleware, async (req: AuthenticatedRequest, res) => {
+  try {
+    if (req.user?.role !== "superadmin") {
+      return res.status(403).json({ error: "Solo superadmins pueden eliminar cotizaciones" });
+    }
+    
+    const { id } = req.params;
+    
+    await db.transaction(async (tx) => {
+      // Eliminar items primero
+      await tx.delete(quoteItems).where(eq(quoteItems.quoteId, id));
+      // Eliminar la cotización
+      await tx.delete(quotes).where(eq(quotes.id, id));
+    });
+    
+    // Registrar en audit log
+    await db.insert(auditLogs).values({
+      userId: req.user.id,
+      action: "delete_quote",
+      entityType: "quote",
+      entityId: id,
+      details: JSON.stringify({ deletedBy: req.user.email }),
+    });
+    
+    res.json({ success: true, message: "Cotización eliminada correctamente" });
+  } catch (error) {
+    console.error("Error eliminando cotización:", error);
+    res.status(500).json({ error: "Error al eliminar cotización" });
+  }
+});
+```
+
+2. FRONTEND - Agregar botón de eliminar en la vista de cotizaciones (client/src/pages/quotes.tsx o similar):
+   - Solo mostrar el botón si el usuario es superadmin
+   - Mostrar confirmación antes de eliminar
+   - Refrescar la lista después de eliminar exitosamente
+
+3. También agregar la misma funcionalidad para eliminar usuarios de prueba:
+   - El endpoint DELETE /api/distributors/:id ya existe pero debe eliminar TODOS los registros relacionados en orden:
+     1. quote_items (de las quotes del usuario)
+     2. quotes
+     3. purchase_order_items (de las orders del usuario)
+     4. purchase_orders
+     5. project_updates (de los projects del usuario)
+     6. projects
+     7. customers
+     8. sessions
+     9. verification_codes
+     10. notifications
+     11. audit_logs
+     12. rebate_records
+     13. backups (createdBy)
+     14. price_history (changedBy)
+     15. import_batches (uploadedBy)
+     16. chat_messages (de conversations del usuario)
+     17. chat_conversations
+     18. Finalmente: distributors
+
+Implementa estos cambios asegurándote de que funcionen correctamente.

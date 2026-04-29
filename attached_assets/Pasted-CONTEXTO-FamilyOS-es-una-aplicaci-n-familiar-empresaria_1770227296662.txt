@@ -1,0 +1,191 @@
+CONTEXTO: FamilyOS es una aplicación familiar/empresarial con autenticación 2FA implementada. 
+Ahora necesitamos el módulo académico para que Emiliano (Medicina) y Marcelo (Ingeniería) 
+gestionen sus estudios universitarios.
+
+IMPORTANTE: 
+- Usar DRIZZLE ORM (NO Prisma)
+- Mantener dark mode en TODOS los componentes
+- Los hijos deben poder ver su propio dashboard académico
+
+=== PASO 1: ACTUALIZAR SEED DE USUARIOS ===
+
+Actualizar server/scripts/seedAdmin.ts para incluir a toda la familia:
+
+const FAMILY_USERS = [
+  { 
+    email: 'jmq73@icloud.com', 
+    name: 'Manuel Molina', 
+    password: 'FamilyOS2024!', 
+    role: 'owner',
+    isAdmin: true 
+  },
+  { 
+    email: 'chela22@hotmail.com', 
+    name: 'Chela Molina', 
+    password: 'FamilyOS2024!', 
+    role: 'owner',
+    isAdmin: true 
+  },
+  { 
+    email: 'elchelomol@gmail.com', 
+    name: 'Marcelo Molina', 
+    password: 'FamilyOS2024!', 
+    role: 'family',
+    isAdmin: false,
+    career: 'Ingeniería'
+  },
+  { 
+    email: 'emolinar2006@gmail.com', 
+    name: 'Emiliano Molina', 
+    password: 'FamilyOS2024!', 
+    role: 'family',
+    isAdmin: false,
+    career: 'Medicina'
+  }
+];
+
+=== PASO 2: SCHEMA ACADÉMICO (shared/schema.ts) ===
+
+Agregar tablas para el módulo académico:
+
+// Períodos académicos (semestres/trimestres)
+export const academicPeriods = pgTable('academic_periods', {
+  id: serial('id').primaryKey(),
+  userId: integer('user_id').references(() => users.id).notNull(),
+  name: varchar('name', { length: 100 }).notNull(),
+  startDate: date('start_date').notNull(),
+  endDate: date('end_date').notNull(),
+  isActive: boolean('is_active').default(true),
+  createdAt: timestamp('created_at').defaultNow()
+});
+
+// Materias/Cursos
+export const courses = pgTable('courses', {
+  id: serial('id').primaryKey(),
+  userId: integer('user_id').references(() => users.id).notNull(),
+  periodId: integer('period_id').references(() => academicPeriods.id),
+  name: varchar('name', { length: 200 }).notNull(),
+  code: varchar('code', { length: 20 }),
+  professor: varchar('professor', { length: 100 }),
+  credits: integer('credits'),
+  color: varchar('color', { length: 7 }).default('#3B82F6'),
+  classroom: varchar('classroom', { length: 50 }),
+  currentGrade: decimal('current_grade', { precision: 5, scale: 2 }),
+  targetGrade: decimal('target_grade', { precision: 5, scale: 2 }).default('90'),
+  status: varchar('status', { length: 20 }).default('active'),
+  createdAt: timestamp('created_at').defaultNow()
+});
+
+// Horario de clases
+export const classSchedule = pgTable('class_schedule', {
+  id: serial('id').primaryKey(),
+  courseId: integer('course_id').references(() => courses.id).notNull(),
+  dayOfWeek: integer('day_of_week').notNull(),
+  startTime: time('start_time').notNull(),
+  endTime: time('end_time').notNull(),
+  classroom: varchar('classroom', { length: 50 }),
+  type: varchar('type', { length: 20 }).default('class')
+});
+
+// Tareas y trabajos
+export const assignments = pgTable('assignments', {
+  id: serial('id').primaryKey(),
+  courseId: integer('course_id').references(() => courses.id).notNull(),
+  title: varchar('title', { length: 200 }).notNull(),
+  description: text('description'),
+  dueDate: timestamp('due_date').notNull(),
+  weight: decimal('weight', { precision: 5, scale: 2 }),
+  maxScore: decimal('max_score', { precision: 5, scale: 2 }).default('100'),
+  score: decimal('score', { precision: 5, scale: 2 }),
+  status: varchar('status', { length: 20 }).default('pending'),
+  priority: varchar('priority', { length: 10 }).default('medium'),
+  attachmentUrl: text('attachment_url'),
+  createdAt: timestamp('created_at').defaultNow()
+});
+
+// Exámenes
+export const exams = pgTable('exams', {
+  id: serial('id').primaryKey(),
+  courseId: integer('course_id').references(() => courses.id).notNull(),
+  title: varchar('title', { length: 200 }).notNull(),
+  examDate: timestamp('exam_date').notNull(),
+  examType: varchar('exam_type', { length: 30 }).notNull(),
+  weight: decimal('weight', { precision: 5, scale: 2 }),
+  maxScore: decimal('max_score', { precision: 5, scale: 2 }).default('100'),
+  score: decimal('score', { precision: 5, scale: 2 }),
+  topics: text('topics'),
+  studyNotes: text('study_notes'),
+  status: varchar('status', { length: 20 }).default('scheduled'),
+  createdAt: timestamp('created_at').defaultNow()
+});
+
+// Notas de estudio
+export const studyNotes = pgTable('study_notes', {
+  id: serial('id').primaryKey(),
+  courseId: integer('course_id').references(() => courses.id).notNull(),
+  title: varchar('title', { length: 200 }).notNull(),
+  content: text('content'),
+  category: varchar('category', { length: 50 }),
+  tags: text('tags'),
+  createdAt: timestamp('created_at').defaultNow(),
+  updatedAt: timestamp('updated_at').defaultNow()
+});
+
+=== PASO 3: RUTAS API (server/routes/academic.ts) ===
+
+Crear archivo completo con endpoints para:
+- GET/POST /periods (períodos académicos)
+- GET/POST/PUT/DELETE /courses (materias)
+- GET/POST/DELETE /schedule (horario)
+- GET/POST/PUT/DELETE /assignments (tareas)
+- GET/POST/PUT/DELETE /exams (exámenes)
+- GET /dashboard (resumen con stats)
+- GET/POST/PUT/DELETE /notes (notas de estudio)
+
+Todos los endpoints deben:
+- Usar authMiddleware
+- Filtrar por userId del usuario autenticado
+- Usar Drizzle ORM (NO Prisma)
+
+=== PASO 4: REGISTRAR RUTAS ===
+
+En server/index.ts:
+import academicRoutes from './routes/academic';
+app.use('/api/academic', academicRoutes);
+
+=== PASO 5: FRONTEND - AcademicDashboard.tsx ===
+
+Crear página con:
+- 4 cards de stats (Materias Activas, Promedio, Tareas Pendientes, Próximos Exámenes)
+- Lista de tareas próximas con prioridad y fecha
+- Lista de exámenes próximos con tipo y temas
+- Grid de materias con progreso hacia meta
+- Soporte completo para dark mode (bg-gray-900, bg-gray-800, text-white)
+
+=== PASO 6: AGREGAR RUTAS EN App.tsx ===
+
+<Route path="/academic" element={<AcademicDashboard />} />
+
+=== PASO 7: AGREGAR AL SIDEBAR ===
+
+Mostrar enlace "Académico" para usuarios con rol 'family' u 'owner'
+
+=== PASO 8: EJECUTAR ===
+
+npm run db:push
+npx tsx server/scripts/seedAdmin.ts
+
+=== VERIFICACIÓN ===
+
+1. Login: emolinar2006@gmail.com / FamilyOS2024! (Emiliano - Medicina)
+   - Crear período "Semestre 4 Medicina"
+   - Agregar materia "Anatomía II"
+   - Crear tarea y examen
+
+2. Login: elchelomol@gmail.com / FamilyOS2024! (Marcelo - Ingeniería)
+   - Crear período "Semestre 5 Ingeniería"
+   - Agregar materia "Cálculo Diferencial"
+   - Crear tarea y examen
+
+3. Login: jmq73@icloud.com / FamilyOS2024! (Manuel - owner)
+   - Verificar que puede acceder al módulo académico

@@ -1,0 +1,125 @@
+# 🚨 ERROR: Rutas de Autenticación Fallan (500)
+
+## Estado Actual
+
+El fix de embeddings funcionó - `/api/health` ahora responde OK.
+
+**PERO** las rutas de autenticación siguen devolviendo 500:
+
+| Endpoint | Status |
+|----------|--------|
+| `/api/health` | ✅ 200 OK |
+| `/api/ping` | ❌ 500 Error |
+| `/api/auth/me` | ❌ 500 Error |
+| `/api/auth/login` | ❌ 500 Error |
+
+## Error Capturado
+
+```
+Login failed: SyntaxError: Unexpected token 'I', "Internal S"... is not valid JSON
+```
+
+El servidor devuelve "Internal Server Error" como texto en lugar de JSON.
+
+---
+
+## Diagnóstico Requerido
+
+### 1. Revisar logs del servidor
+
+Buscar errores relacionados con:
+- `auth`
+- `login`
+- `session`
+- `database`
+- `bcrypt`
+
+### 2. Posibles causas
+
+#### A) Error en middleware de sesión
+```typescript
+// ¿Está configurado correctamente express-session?
+// ¿SESSION_SECRET está definido?
+```
+
+#### B) Error de conexión a BD en rutas de auth
+```typescript
+// Las rutas de auth hacen queries a la BD
+// Si la conexión falla, devuelve 500
+```
+
+#### C) Error en bcrypt o dependencias
+```typescript
+// bcrypt requiere compilación nativa
+// Puede fallar en ciertos entornos
+```
+
+#### D) Error en el schema de Drizzle
+```typescript
+// Si hay mismatch entre schema y BD
+```
+
+---
+
+## Acción Requerida
+
+### Paso 1: Ver logs específicos de auth
+
+```bash
+# En la terminal de Replit, buscar errores de auth
+grep -i "auth\|login\|session" logs.txt
+```
+
+### Paso 2: Probar endpoint directamente
+
+```bash
+curl -X POST https://airpipe.replit.app/api/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"email":"jmq73@icloud.com","password":"Admin123!"}' \
+  -v
+```
+
+### Paso 3: Verificar variables de entorno
+
+```bash
+echo "SESSION_SECRET exists: $([ -n "$SESSION_SECRET" ] && echo 'YES' || echo 'NO')"
+echo "DATABASE_URL exists: $([ -n "$DATABASE_URL" ] && echo 'YES' || echo 'NO')"
+```
+
+### Paso 4: Revisar server/routes.ts
+
+Buscar la ruta `/api/auth/login` y verificar:
+1. Que no hay errores de sintaxis
+2. Que las queries a BD están en try-catch
+3. Que bcrypt está importado correctamente
+
+---
+
+## Verificación Rápida
+
+Agrega logging temporal a la ruta de login:
+
+```typescript
+// En la ruta POST /api/auth/login
+app.post("/api/auth/login", async (req, res) => {
+  console.log("🔐 Login attempt:", req.body.email);
+  try {
+    // ... código existente
+  } catch (error) {
+    console.error("❌ Login error:", error);
+    return res.status(500).json({ error: "Error interno", details: error.message });
+  }
+});
+```
+
+Esto mostrará el error exacto en los logs.
+
+---
+
+## Responde con:
+
+1. **Los logs del servidor** cuando intentas hacer login
+2. **El error exacto** que aparece en la consola de Replit
+3. **El resultado** de los comandos de diagnóstico
+
+Con esta información identificaré la causa exacta.

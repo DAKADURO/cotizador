@@ -1,0 +1,621 @@
+# Guia Paso a Paso - Cerrar el Ultimo 5%
+## Redis + Pen Test + pg-boss
+
+---
+
+# PASO 1: Crear Base de Datos Redis en Upstash (5 minutos)
+
+Ya tienes la cuenta creada. Ahora:
+
+### 1.1 Crear la base de datos
+
+1. Ve a **https://console.upstash.com**
+2. Haz clic en **"Create Database"** (boton verde/azul)
+3. Configura:
+   - **Name**: `airpipe-sessions`
+   - **Type**: `Regional` (no Global, para el free tier)
+   - **Region**: Selecciona **US-East-1** (o la region mas cercana a tu servidor de Replit)
+   - **Eviction**: Deja deshabilitado (queremos que las sesiones persistan)
+   - **TLS**: Habilitado (encriptacion en transito)
+4. Haz clic en **"Create"**
+
+### 1.2 Obtener la REDIS_URL
+
+Una vez creada la base de datos:
+
+1. En el dashboard de tu base de datos, busca la seccion **"Connect to your database"**
+2. Haz clic en la pestaña que diga **"ioredis"** o **"Node.js"**
+3. Copia la URL que aparece. Se ve algo asi:
+
+```
+rediss://default:AbCdEfGhIjKlMnOpQrStUvWxYz1234567890@us1-strong-whale-12345.upstash.io:6379
+```
+
+**IMPORTANTE**: Nota que es `rediss://` (con doble S) no `redis://`. La doble S indica TLS. Esto es correcto para Upstash.
+
+### 1.3 Configurar en Replit
+
+1. Ve a tu proyecto en Replit: **https://replit.com** -> tu proyecto B2B-Quote-System
+2. En el panel izquierdo, haz clic en **"Secrets"** (icono de candado) o ve a la pestana de Secrets en la configuracion
+3. Agrega un nuevo secret:
+   - **Key**: `REDIS_URL`
+   - **Value**: Pega la URL completa de Upstash (la `rediss://default:...`)
+4. Haz clic en **"Add Secret"**
+
+### 1.4 Verificar conexion
+
+Despues de agregar el secret, reinicia la app en Replit. En los logs deberia aparecer algo como:
+
+```
+INFO: Redis connected successfully
+```
+
+Si NO aparece ese mensaje, significa que el codigo de Redis no fue implementado en las sesiones anteriores. En ese caso, usa el **Prompt REDIS** que esta mas abajo.
+
+---
+
+# PASO 2: Prompts para Replit
+
+Pega estos prompts en Replit en orden.
+
+---
+
+## Prompt REDIS - Implementar Session Cache con Redis (SOLO si no existe)
+
+```
+Actua como un experto en infraestructura enterprise. Verifica si ya existe el archivo `server/utils/redis.ts` y `server/services/session-cache.ts`. Si ya existen y estan funcionales, solo verifica que la variable de entorno REDIS_URL esta siendo leida correctamente y pasa al siguiente paso.
+
+Si NO existen, implementa lo siguiente:
+
+1. Instala: npm install ioredis
+
+2. Crea `server/utils/redis.ts`:
+
+import Redis from 'ioredis';
+import logger from './logger';
+
+let redisClient: Redis | null = null;
+
+export function getRedis(): Redis | null {
+  if (!process.env.REDIS_URL) {
+    return null;
+  }
+  if (!redisClient) {
+    redisClient = new Redis(process.env.REDIS_URL, {
+      maxRetriesPerRequest: 3,
+      retryStrategy(times) {
+        if (times > 3) return null;
+        return Math.min(times * 200, 2000);
+      },
+      lazyConnect: true,
+      enableOfflineQueue: false,
+      tls: process.env.REDIS_URL?.startsWith('rediss://') ? {} : undefined,
+    });
+    redisClient.on('error', (err) => {
+      logger.warn({ err }, 'Redis connection error - falling back to DB sessions');
+    });
+    redisClient.on('connect', () => {
+      logger.info('Redis connected successfully');
+    });
+  }
+  return redisClient;
+}
+
+export async function connectRedis(): Promise<boolean> {
+  const redis = getRedis();
+  if (!redis) {
+    logger.info('REDIS_URL not configured - sessions will use DB only');
+    return false;
+  }
+  try {
+    await redis.connect();
+    await redis.ping();
+    logger.info('Redis ping successful');
+    return true;
+  } catch (err) {
+    logger.warn({ err }, 'Redis unavailable - sessions will use DB only');
+    return false;
+  }
+}
+
+export async function disconnectRedis(): Promise<void> {
+  if (redisClient) {
+    await redisClient.quit().catch(() => {});
+    redisClient = null;
+  }
+}
+
+3. Crea `server/services/session-cache.ts`:
+
+import { getRedis } from '../utils/redis';
+
+const SESSION_PREFIX = 'sess:';
+const SESSION_TTL = 30 * 60; // 30 minutos
+
+interface CachedSession {
+  id: string;
+  distributorId: string;
+  role: string;
+  lastActivityAt: string;
+  expiresAt: string;
+}
+
+export async function getCachedSession(token: string): Promise<CachedSession | null> {
+  const redis = getRedis();
+  if (!redis) return null;
+  try {
+    const data = await redis.get(SESSION_PREFIX + token);
+    if (!data) return null;
+    return JSON.parse(data);
+  } catch {
+    return null;
+  }
+}
+
+export async function setCachedSession(token: string, session: CachedSession): Promise<void> {
+  const redis = getRedis();
+  if (!redis) return;
+  try {
+    await redis.setex(SESSION_PREFIX + token, SESSION_TTL, JSON.stringify(session));
+  } catch {}
+}
+
+export async function deleteCachedSession(token: string): Promise<void> {
+  const redis = getRedis();
+  if (!redis) return;
+  try {
+    await redis.del(SESSION_PREFIX + token);
+  } catch {}
+}
+
+export async function refreshSessionTTL(token: string): Promise<void> {
+  const redis = getRedis();
+  if (!redis) return;
+  try {
+    await redis.expire(SESSION_PREFIX + token, SESSION_TTL);
+  } catch {}
+}
+
+4. En `server/middleware/auth.ts`:
+   - Importa getCachedSession, setCachedSession, refreshSessionTTL
+   - ANTES de buscar la sesion en PostgreSQL:
+     a) Intenta obtenerla del cache Redis
+     b) Si cache hit: refreshSessionTTL, asigna req.user, actualiza lastActivityAt en DB (fire-and-forget), llama next()
+     c) Si cache miss: busca en DB normalmente, y despues de encontrarla, populala en Redis cache
+
+5. En las rutas de login: despues de crear sesion en DB, tambien setCachedSession()
+6. En las rutas de logout: deleteCachedSession() ademas de eliminar de DB
+
+7. En `server/index.ts`:
+   - Al iniciar: import { connectRedis } from './utils/redis'; await connectRedis();
+   - En graceful shutdown: import { disconnectRedis } from './utils/redis'; await disconnectRedis();
+
+8. En el health check (/api/health):
+   - Agrega: redis: { status: getRedis() ? 'connected' : 'not_configured' }
+
+CRITICO: La app DEBE funcionar perfectamente SIN Redis. Si REDIS_URL no esta configurada o Redis falla, todo funciona via PostgreSQL como antes. Redis es SOLO un cache de sesiones para mejorar performance.
+
+Verifica que la app compile, arranque, y que en los logs aparezca "Redis connected successfully" si REDIS_URL esta configurada.
+```
+
+---
+
+## Prompt PG-BOSS - Cola de Jobs Persistente
+
+```
+Actua como un experto en sistemas de colas enterprise. Necesito reemplazar la cola de emails in-memory con una cola PERSISTENTE que sobreviva reinicios del proceso.
+
+1. Instala: npm install pg-boss
+
+2. Crea `server/services/job-queue.ts`:
+
+import PgBoss from 'pg-boss';
+import logger from '../utils/logger';
+
+let boss: PgBoss | null = null;
+
+interface SendEmailJob {
+  to: string;
+  subject: string;
+  html: string;
+  from?: string;
+  replyTo?: string;
+  source: string;
+}
+
+export async function initJobQueue(): Promise<void> {
+  if (!process.env.DATABASE_URL) return;
+
+  try {
+    boss = new PgBoss({
+      connectionString: process.env.DATABASE_URL,
+      retryLimit: 3,
+      retryDelay: 120,
+      retryBackoff: true,
+      expireInHours: 24,
+      archiveCompletedAfterSeconds: 86400,
+      deleteAfterDays: 7,
+      schema: 'pgboss',
+    });
+
+    boss.on('error', (error) => {
+      logger.error({ err: error }, 'pg-boss error');
+    });
+
+    await boss.start();
+    logger.info('pg-boss job queue started');
+
+    // Worker para enviar emails
+    await boss.work<SendEmailJob>('send-email', { teamSize: 2, teamConcurrency: 1 }, async (job) => {
+      const { to, subject, html, from, replyTo, source } = job.data;
+      logger.info({ to: to.substring(0, 3) + '***', source }, 'Processing email job');
+
+      // Usar Resend para enviar
+      const { Resend } = await import('resend');
+      const resend = new Resend(process.env.RESEND_API_KEY);
+
+      await resend.emails.send({
+        from: from || process.env.RESEND_FROM_EMAIL || 'AIRpipe <noreply@airpipe.com.mx>',
+        to,
+        subject,
+        html,
+        replyTo,
+      });
+
+      logger.info({ to: to.substring(0, 3) + '***', source }, 'Email sent via pg-boss');
+    });
+
+  } catch (err) {
+    logger.warn({ err }, 'pg-boss failed to start - emails will be sent synchronously');
+    boss = null;
+  }
+}
+
+export async function stopJobQueue(): Promise<void> {
+  if (boss) {
+    await boss.stop({ graceful: true, timeout: 10000 });
+    logger.info('pg-boss stopped gracefully');
+    boss = null;
+  }
+}
+
+export async function enqueueEmail(data: SendEmailJob): Promise<string | null> {
+  if (!boss) return null;
+  try {
+    const jobId = await boss.send('send-email', data, {
+      retryLimit: 3,
+      retryDelay: 120,
+      expireInMinutes: 60,
+    });
+    logger.info({ jobId, source: data.source }, 'Email enqueued');
+    return jobId;
+  } catch (err) {
+    logger.warn({ err }, 'Failed to enqueue email');
+    return null;
+  }
+}
+
+export async function getJobQueueStats() {
+  if (!boss) return null;
+  try {
+    const states = await boss.getQueueSize('send-email');
+    return states;
+  } catch {
+    return null;
+  }
+}
+
+3. Modifica los puntos donde se envian emails para intentar usar la cola:
+
+   En `server/services/otp.ts` (donde se envia el OTP por email):
+   - Importa enqueueEmail
+   - ANTES del envio directo con Resend, intenta encolar:
+     const jobId = await enqueueEmail({ to: email, subject, html, source: 'otp' });
+     if (jobId) {
+       // Encolado exitosamente, pg-boss lo enviara
+       return;
+     }
+     // Fallback: envio sincrono directo si pg-boss no esta disponible
+     // ... codigo de envio existente ...
+
+   Haz lo mismo para:
+   - Email de forgot-password (source: 'reset')
+   - Email de bienvenida/verificacion (source: 'verification')
+
+4. En `server/index.ts`:
+   - Al iniciar (despues de connectRedis): await initJobQueue();
+   - En graceful shutdown (ANTES de cerrar DB): await stopJobQueue();
+
+5. Agrega endpoint GET `/api/admin/jobs/stats` (solo superadmin) que retorne getJobQueueStats()
+
+CRITICO: Si pg-boss falla al iniciar, la app sigue funcionando. enqueueEmail() retorna null y el codigo usa el envio directo como fallback. Zero riesgo de romper funcionalidad.
+
+Verifica que la app compile y que el envio de OTP siga funcionando.
+```
+
+---
+
+## Prompt PEN TEST - Tests Automatizados OWASP Top 10
+
+```
+Actua como un pentester profesional. Crea un archivo de tests automatizados que verifique las protecciones OWASP Top 10 del sistema. Estos tests hacen requests HTTP reales contra la app corriendo.
+
+1. Crea `server/__tests__/pentest.test.ts`:
+
+import { describe, test, expect } from 'vitest';
+
+const BASE_URL = process.env.TEST_BASE_URL || 'http://localhost:5000';
+
+async function fetchAPI(path: string, options?: RequestInit) {
+  return fetch(BASE_URL + path, { ...options, redirect: 'manual' });
+}
+
+describe('OWASP Top 10 Security Tests', () => {
+
+  // A01 - Broken Access Control
+  describe('A01 - Access Control', () => {
+    test('rutas protegidas retornan 401 sin auth', async () => {
+      const routes = ['/api/customers', '/api/quotes', '/api/products', '/api/projects', '/api/purchase-orders'];
+      for (const route of routes) {
+        const res = await fetchAPI(route);
+        expect(res.status).toBe(401);
+      }
+    });
+
+    test('rutas admin retornan 401/403 sin rol admin', async () => {
+      const routes = ['/api/admin/metrics', '/api/admin/backups'];
+      for (const route of routes) {
+        const res = await fetchAPI(route);
+        expect([401, 403]).toContain(res.status);
+      }
+    });
+
+    test('path traversal no expone archivos del servidor', async () => {
+      const paths = ['/api/../.env', '/api/../../etc/passwd', '/public/..%2F..%2F.env'];
+      for (const p of paths) {
+        const res = await fetchAPI(p);
+        const text = await res.text();
+        expect(text).not.toContain('DATABASE_URL');
+        expect(text).not.toContain('SESSION_SECRET');
+      }
+    });
+  });
+
+  // A02 - Cryptographic Failures
+  describe('A02 - Crypto', () => {
+    test('headers de seguridad presentes', async () => {
+      const res = await fetchAPI('/api/health/live');
+      expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(res.headers.get('x-frame-options')).toBeTruthy();
+    });
+
+    test('CSP header presente', async () => {
+      const res = await fetchAPI('/api/health/live');
+      const csp = res.headers.get('content-security-policy');
+      expect(csp).toBeTruthy();
+      expect(csp).toContain('default-src');
+    });
+
+    test('X-Powered-By eliminado', async () => {
+      const res = await fetchAPI('/api/health/live');
+      expect(res.headers.get('x-powered-by')).toBeNull();
+    });
+  });
+
+  // A03 - Injection
+  describe('A03 - Injection', () => {
+    test('SQL injection en login rechazado', async () => {
+      const payloads = [
+        { email: "admin' OR '1'='1", password: 'test' },
+        { email: "'; DROP TABLE distributors;--", password: 'test' },
+        { email: "' UNION SELECT * FROM distributors--", password: 'test' },
+      ];
+      for (const payload of payloads) {
+        const res = await fetchAPI('/api/auth/password-login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        expect(res.status).not.toBe(200);
+        const body = await res.text();
+        expect(body.toLowerCase()).not.toContain('syntax error');
+        expect(body.toLowerCase()).not.toContain('pg_');
+      }
+    });
+
+    test('XSS en campos no se refleja', async () => {
+      const xss = ['<script>alert(1)</script>', '<img src=x onerror=alert(1)>'];
+      for (const payload of xss) {
+        const res = await fetchAPI('/api/customers', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: payload }),
+        });
+        const body = await res.text();
+        expect(body).not.toContain('<script>');
+        expect(body).not.toContain('onerror');
+      }
+    });
+
+    test('prototype pollution rechazado', async () => {
+      const res = await fetchAPI('/api/auth/password-login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'test@test.com',
+          password: 'test',
+          __proto__: { isAdmin: true },
+          constructor: { prototype: { isAdmin: true } },
+        }),
+      });
+      expect(res.status).not.toBe(500);
+    });
+  });
+
+  // A04 - Insecure Design (anti-enumeration)
+  describe('A04 - Anti-Enumeration', () => {
+    test('login retorna mismo error para email existente e inexistente', async () => {
+      const res1 = await fetchAPI('/api/auth/password-login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'noexiste@fake.com', password: 'WrongPass123!' }),
+      });
+      const body1 = await res1.json().catch(() => ({}));
+
+      const res2 = await fetchAPI('/api/auth/password-login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'almacen@airpipe.com.mx', password: 'WrongPass123!' }),
+      });
+      const body2 = await res2.json().catch(() => ({}));
+
+      expect(res1.status).toBe(res2.status);
+    });
+
+    test('forgot-password siempre retorna 200', async () => {
+      const res1 = await fetchAPI('/api/auth/forgot-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'noexiste@fake.com' }),
+      });
+      expect(res1.status).toBe(200);
+
+      const res2 = await fetchAPI('/api/auth/forgot-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'almacen@airpipe.com.mx' }),
+      });
+      expect(res2.status).toBe(200);
+    });
+  });
+
+  // A05 - Security Misconfiguration
+  describe('A05 - Misconfiguration', () => {
+    test('no expone stack traces', async () => {
+      const res = await fetchAPI('/api/ruta-que-no-existe-12345');
+      const body = await res.text();
+      expect(body).not.toContain('at Function');
+      expect(body).not.toContain('node_modules');
+      expect(body).not.toContain('.ts:');
+    });
+
+    test('.env no accesible', async () => {
+      for (const p of ['/.env', '/api/.env', '/.env.example']) {
+        const res = await fetchAPI(p);
+        const body = await res.text();
+        expect(body).not.toContain('DATABASE_URL');
+      }
+    });
+  });
+
+  // A07 - Auth Failures
+  describe('A07 - Rate Limiting', () => {
+    test('rate limiting activo en login', async () => {
+      const requests = Array.from({ length: 12 }, () =>
+        fetchAPI('/api/auth/password-login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: 'ratelimit@test.com', password: 'wrong' }),
+        })
+      );
+      const responses = await Promise.all(requests);
+      const statuses = responses.map(r => r.status);
+      expect(statuses).toContain(429);
+    });
+  });
+
+  // A09 - Logging
+  describe('A09 - Logging', () => {
+    test('X-Request-ID presente', async () => {
+      const res = await fetchAPI('/api/health/live');
+      const reqId = res.headers.get('x-request-id');
+      expect(reqId).toBeTruthy();
+      expect(reqId!.length).toBeGreaterThan(5);
+    });
+
+    test('X-API-Version presente', async () => {
+      const res = await fetchAPI('/api/health/live');
+      expect(res.headers.get('x-api-version')).toBeTruthy();
+    });
+  });
+
+  // Health Checks
+  describe('System Health', () => {
+    test('liveness probe', async () => {
+      const res = await fetchAPI('/api/health/live');
+      expect(res.status).toBe(200);
+    });
+
+    test('readiness probe', async () => {
+      const res = await fetchAPI('/api/health/ready');
+      expect([200, 503]).toContain(res.status);
+    });
+
+    test('detailed health', async () => {
+      const res = await fetchAPI('/api/health');
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body).toHaveProperty('status');
+    });
+  });
+});
+
+2. En package.json agrega el script:
+   "test:security": "vitest run server/__tests__/pentest.test.ts"
+
+3. Para ejecutar: Primero asegurate de que la app este corriendo (npm run dev en una terminal), luego en otra terminal: npm run test:security
+
+4. Si algun test FALLA, es una vulnerabilidad REAL que debe corregirse inmediatamente. Corrigela antes de continuar.
+
+5. Despues de que todos los tests pasen, muestra un resumen:
+   - Total tests: X
+   - Passed: X
+   - Failed: X
+   - Categorias OWASP cubiertas: A01, A02, A03, A04, A05, A07, A09
+
+Verifica que todos los tests pasen.
+```
+
+---
+
+# PASO 3: Orden de Ejecucion en Replit
+
+| # | Que hacer | Donde |
+|---|-----------|-------|
+| 1 | Crear Redis en Upstash | console.upstash.com |
+| 2 | Copiar REDIS_URL | Replit Secrets |
+| 3 | Pegar **Prompt REDIS** | Replit AI |
+| 4 | Verificar "Redis connected" en logs | Replit Console |
+| 5 | Pegar **Prompt PG-BOSS** | Replit AI |
+| 6 | Verificar "pg-boss started" en logs | Replit Console |
+| 7 | Pegar **Prompt PEN TEST** | Replit AI |
+| 8 | Ejecutar `npm run test:security` | Replit Shell |
+| 9 | Verificar que todos los tests pasen | Replit Shell |
+
+---
+
+# PASO 4: Verificacion Final
+
+Despues de ejecutar todo, verifica en Replit:
+
+```bash
+# En la shell de Replit:
+
+# 1. Verificar que Redis esta conectado
+curl http://localhost:5000/api/health | jq .
+
+# 2. Verificar que pg-boss esta corriendo (revisar logs)
+# Deberia aparecer: "pg-boss job queue started"
+
+# 3. Ejecutar pen tests
+npm run test:security
+
+# 4. Ejecutar todos los tests
+npm test
+
+# 5. Health checks
+curl http://localhost:5000/api/health/live
+curl http://localhost:5000/api/health/ready
+```
+
+Si todo pasa: **Sistema al ~98% enterprise**. El 2% restante es auditoria profesional externa.

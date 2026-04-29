@@ -1,0 +1,82 @@
+PROBLEMA: Al eliminar usuarios desde la administración aparece "Error 500: Error al eliminar usuario". Esto ocurre porque hay foreign keys que referencian al usuario en otras tablas.
+
+SOLUCIÓN REQUERIDA:
+
+Busca el endpoint DELETE de usuarios/distribuidores en server/routes.ts (probablemente sea DELETE /api/distributors/:id o similar) y reemplázalo con una implementación que:
+
+1. Use una transacción de base de datos (db.transaction)
+
+2. Elimine TODOS los registros relacionados en este orden ANTES de eliminar el usuario:
+```typescript
+await db.transaction(async (tx) => {
+  // 1. Eliminar sesiones del usuario
+  await tx.delete(sessions).where(eq(sessions.distributorId, userId));
+  
+  // 2. Eliminar códigos de verificación
+  await tx.delete(verificationCodes).where(eq(verificationCodes.distributorId, userId));
+  
+  // 3. Eliminar notificaciones
+  await tx.delete(notifications).where(eq(notifications.userId, userId));
+  
+  // 4. Eliminar audit logs (si existe la tabla)
+  await tx.delete(auditLogs).where(eq(auditLogs.userId, userId));
+  
+  // 5. Eliminar mensajes de chat
+  const conversations = await tx.select().from(chatConversations).where(eq(chatConversations.userId, userId));
+  for (const conv of conversations) {
+    await tx.delete(chatMessages).where(eq(chatMessages.conversationId, conv.id));
+  }
+  await tx.delete(chatConversations).where(eq(chatConversations.userId, userId));
+  
+  // 6. Eliminar items de cotizaciones y cotizaciones
+  const quotes = await tx.select().from(quotes).where(eq(quotes.distributorId, userId));
+  for (const quote of quotes) {
+    await tx.delete(quoteItems).where(eq(quoteItems.quoteId, quote.id));
+  }
+  await tx.delete(quotes).where(eq(quotes.distributorId, userId));
+  
+  // 7. Eliminar items de órdenes de compra y órdenes
+  const orders = await tx.select().from(purchaseOrders).where(eq(purchaseOrders.distributorId, userId));
+  for (const order of orders) {
+    await tx.delete(purchaseOrderItems).where(eq(purchaseOrderItems.purchaseOrderId, order.id));
+  }
+  await tx.delete(purchaseOrders).where(eq(purchaseOrders.distributorId, userId));
+  
+  // 8. Eliminar actualizaciones de proyectos y proyectos
+  const projects = await tx.select().from(projects).where(eq(projects.distributorId, userId));
+  for (const project of projects) {
+    await tx.delete(projectUpdates).where(eq(projectUpdates.projectId, project.id));
+  }
+  await tx.delete(projects).where(eq(projects.distributorId, userId));
+  
+  // 9. Eliminar clientes del distribuidor
+  await tx.delete(customers).where(eq(customers.distributorId, userId));
+  
+  // 10. Eliminar registros de rebates
+  await tx.delete(rebateRecords).where(eq(rebateRecords.distributorId, userId));
+  
+  // 11. Eliminar backups creados por el usuario
+  await tx.delete(backups).where(eq(backups.createdBy, userId));
+  
+  // 12. Eliminar price history
+  await tx.delete(priceHistory).where(eq(priceHistory.changedBy, userId));
+  
+  // 13. Eliminar import batches
+  await tx.delete(importBatches).where(eq(importBatches.uploadedBy, userId));
+  
+  // 14. Finalmente eliminar el usuario
+  await tx.delete(distributors).where(eq(distributors.id, userId));
+});
+```
+
+3. Agrega manejo de errores apropiado con try-catch
+4. Retorna { success: true, message: "Usuario eliminado correctamente" }
+5. Si hay error, retorna status 500 con el mensaje de error específico para debug
+
+IMPORTANTE: 
+- Revisa qué tablas realmente existen en shared/schema.ts
+- Solo incluye las tablas que existan
+- Importa todas las tablas necesarias del schema
+- Usa el nombre correcto de las columnas (camelCase en código, snake_case en DB)
+
+Implementa esta solución completa.

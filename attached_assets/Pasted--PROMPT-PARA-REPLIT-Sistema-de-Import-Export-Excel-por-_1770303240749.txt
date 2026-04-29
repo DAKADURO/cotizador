@@ -1,0 +1,249 @@
+# PROMPT PARA REPLIT: Sistema de Import/Export Excel por Categoría
+
+## CONTEXTO
+Sistema AIRpipe B2B. Necesito agregar funcionalidad de descarga y carga de productos vía Excel por categoría, solo para superadmin.
+
+## ESQUEMA EXISTENTE (NO MODIFICAR)
+```typescript
+// products - campos relevantes:
+itemCode: varchar(20).unique()  // CLAVE PRIMARIA LÓGICA
+description: varchar(500)
+category: varchar(100)
+nominalDiameterInches: varchar(20)
+nominalDiameterMm: integer
+listPriceUsd: decimal(10,2)
+isActive: boolean
+categoryId: uuid (FK productCategories)
+customData: jsonb
+
+// Tablas de auditoría existentes: bulkImportLogs, productAuditLog, priceHistory
+// Permisos existentes: products.import, products.export (solo superadmin)
+```
+
+---
+
+## REQUERIMIENTOS FUNCIONALES
+
+### 1. BOTONES EN UI (dentro de cada categoría)
+Ubicación: En la vista de productos de cada categoría, agregar dos botones visibles SOLO para superadmin:
+
+```
+[📥 Descargar Plantilla Excel]  [📤 Importar Excel]
+```
+
+### 2. DESCARGAR PLANTILLA EXCEL
+
+**Endpoint:** `GET /api/products/categories/:categoryId/export`
+
+**Lógica:**
+- Si la categoría tiene productos: descargar Excel con TODOS los productos de esa categoría
+- Si la categoría está vacía: descargar Excel con headers vacíos (plantilla)
+
+**Columnas del Excel (en este orden exacto):**
+| Columna | Campo BD | Requerido | Notas |
+|---------|----------|-----------|-------|
+| A: Número de Parte | itemCode | ✅ | ÚNICO GLOBAL, no editable si existe |
+| B: Descripción | description | ✅ | Max 500 chars |
+| C: Diámetro (pulg) | nominalDiameterInches | ❌ | Ej: "1/2", "3/4" |
+| D: Diámetro (mm) | nominalDiameterMm | ❌ | Entero |
+| E: Precio USD | listPriceUsd | ✅ | Decimal 2 decimales |
+| F: Activo | isActive | ✅ | TRUE/FALSE |
+
+**Formato del archivo:** `{categorySlug}_productos_{YYYYMMDD_HHmmss}.xlsx`
+
+**Registrar en auditoría:**
+```typescript
+// Insertar en bulkImportLogs con action: 'export'
+{
+  categoryId,
+  fileName,
+  totalRows: productCount,
+  status: 'completed',
+  userId: currentUser.id,
+  action: 'export' // agregar este campo si no existe
+}
+```
+
+### 3. IMPORTAR EXCEL
+
+**Endpoint:** `POST /api/products/categories/:categoryId/import`
+
+**Flujo de importación (3 pasos):**
+
+#### PASO 1: Validación (sin aplicar cambios)
+```typescript
+// POST /api/products/categories/:categoryId/import/validate
+// Body: FormData con archivo Excel
+
+// Respuesta:
+{
+  valid: boolean,
+  summary: {
+    totalRows: number,
+    newProducts: number,      // itemCode no existe en BD
+    updatedProducts: number,  // itemCode existe, hay cambios
+    deactivatedProducts: number, // están en BD pero NO en Excel
+    unchangedProducts: number,   // sin cambios
+    errors: Array<{row: number, field: string, message: string}>
+  },
+  priceAlerts: Array<{       // Cambios de precio >20%
+    itemCode: string,
+    oldPrice: number,
+    newPrice: number,
+    changePercent: number
+  }>,
+  changes: Array<{           // Detalle de cada cambio
+    itemCode: string,
+    type: 'new' | 'update' | 'deactivate',
+    fields: Array<{field: string, oldValue: any, newValue: any}>
+  }>
+}
+```
+
+#### PASO 2: Confirmación del usuario
+Mostrar modal con resumen:
+```
+╔══════════════════════════════════════════════════════════╗
+║  RESUMEN DE IMPORTACIÓN - Categoría: {categoryName}      ║
+╠══════════════════════════════════════════════════════════╣
+║  ➕ Productos nuevos:        {newProducts}               ║
+║  ✏️  Productos actualizados:  {updatedProducts}          ║
+║  🚫 Productos a desactivar:  {deactivatedProducts}       ║
+║  ⚠️  Alertas de precio (>20%): {priceAlerts.length}      ║
+╠══════════════════════════════════════════════════════════╣
+║  [Ver detalle de cambios]  [Ver alertas de precio]       ║
+╠══════════════════════════════════════════════════════════╣
+║  ¿Está seguro de aplicar estos cambios?                  ║
+║                                                          ║
+║  [Cancelar]                    [✅ Confirmar Importación]║
+╚══════════════════════════════════════════════════════════╝
+```
+
+**Si hay alertas de precio >20%, mostrar advertencia adicional:**
+```
+⚠️ ATENCIÓN: {n} productos tienen cambios de precio mayores al 20%:
+- {itemCode}: $10.00 → $15.00 (+50%)
+- {itemCode}: $20.00 → $12.00 (-40%)
+```
+
+#### PASO 3: Aplicar cambios
+```typescript
+// POST /api/products/categories/:categoryId/import/apply
+// Body: { validationToken: string } // token del paso 1
+
+// Lógica:
+1. Para cada itemCode en Excel:
+   - Si NO existe en BD → INSERT (producto nuevo)
+   - Si existe y hay cambios → UPDATE
+
+2. Para productos en BD que NO están en Excel:
+   - UPDATE isActive = false (NO eliminar)
+
+3. Registrar en priceHistory cada cambio de precio
+
+4. Registrar en bulkImportLogs:
+   {
+     categoryId,
+     fileName,
+     totalRows,
+     createdCount,
+     updatedCount,
+     deactivatedCount, // agregar campo si no existe
+     errorCount,
+     errors: [],
+     status: 'completed',
+     userId,
+     completedAt: now()
+   }
+```
+
+### 4. HISTORIAL DE CAMBIOS (en UI)
+
+Agregar pestaña/sección "Historial de Importaciones" dentro de cada categoría:
+
+```typescript
+// GET /api/products/categories/:categoryId/import-history?limit=50
+
+// Mostrar tabla:
+| Fecha | Usuario | Archivo | Nuevos | Actualizados | Desactivados | Errores | Acción |
+|-------|---------|---------|--------|--------------|--------------|---------|--------|
+| 2026-02-05 | admin@... | tuberias_20260205.xlsx | 5 | 12 | 0 | 0 | [Ver detalle] |
+```
+
+**Limitar a últimos 50 registros por categoría.**
+
+---
+
+## VALIDACIONES REQUERIDAS
+
+```typescript
+// En el backend, validar:
+
+1. PERMISOS:
+   if (!hasPermission(user.role, 'products.import')) {
+     return res.status(403).json({ error: 'Sin permisos para importar' });
+   }
+
+2. FORMATO ARCHIVO:
+   - Solo .xlsx
+   - Máximo 5MB
+   - Máximo 5000 filas
+
+3. DATOS POR FILA:
+   - itemCode: requerido, max 20 chars, alfanumérico con guiones
+   - description: requerido, max 500 chars
+   - listPriceUsd: requerido, > 0, max 2 decimales
+   - isActive: debe ser TRUE, FALSE, 1, 0, "Sí", "No"
+
+4. UNICIDAD:
+   - itemCode debe ser único GLOBAL (no solo en categoría)
+   - Si itemCode existe en OTRA categoría → ERROR
+
+5. ALERTAS PRECIO:
+   - Si |newPrice - oldPrice| / oldPrice > 0.20 → agregar a priceAlerts
+```
+
+---
+
+## COMPONENTES REACT A CREAR/MODIFICAR
+
+```typescript
+// client/src/components/products/
+
+1. ExcelImportExportButtons.tsx  // Los dos botones
+2. ImportValidationModal.tsx     // Modal de confirmación paso 2
+3. ImportHistoryTable.tsx        // Tabla de historial
+4. PriceAlertsBadge.tsx          // Badge de alertas de precio
+
+// Integrar en la vista existente de categoría de productos
+```
+
+---
+
+## ENDPOINTS RESUMEN
+
+| Método | Endpoint | Descripción |
+|--------|----------|-------------|
+| GET | `/api/products/categories/:id/export` | Descargar Excel |
+| POST | `/api/products/categories/:id/import/validate` | Validar sin aplicar |
+| POST | `/api/products/categories/:id/import/apply` | Aplicar cambios |
+| GET | `/api/products/categories/:id/import-history` | Historial |
+
+---
+
+## LIBRERÍAS A USAR
+
+Ya tienes `xlsx` instalado en package.json. Usar:
+```typescript
+import * as XLSX from 'xlsx';
+```
+
+---
+
+## NOTAS IMPORTANTES
+
+1. **NO eliminar productos**, solo marcar `isActive = false`
+2. **itemCode es inmutable** - si existe, no se puede cambiar
+3. **Guardar precio anterior** en `priceHistory` antes de actualizar
+4. **Transacción BD** - todo el import debe ser atómico (rollback si falla)
+5. **Límite 50 registros** en historial por categoría

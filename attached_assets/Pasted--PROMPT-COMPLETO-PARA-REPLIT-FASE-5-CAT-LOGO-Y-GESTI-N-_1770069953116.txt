@@ -1,0 +1,1711 @@
+# 🚀 PROMPT COMPLETO PARA REPLIT - FASE 5: CATÁLOGO Y GESTIÓN DE PRODUCTOS
+
+## ⚠️ ADVERTENCIA CRÍTICA - LEER ANTES DE CODIFICAR
+
+Este prompt incluye lecciones aprendidas de **errores reales encontrados en producción**. Seguir estas reglas evitará bugs que ya fueron corregidos.
+
+---
+
+## 🔴 REGLAS DE ROBUSTEZ OBLIGATORIAS
+
+### Errores Críticos que YA Ocurrieron (y sus soluciones)
+
+| # | Error | Causa Raíz | Solución Obligatoria |
+|---|-------|-----------|---------------------|
+| 1 | **BD Dev ≠ Prod** | Replit usa bases de datos separadas para desarrollo y producción | Implementar seed automático que se ejecute al iniciar el servidor |
+| 2 | **Embeddings 500** | El proxy de Replit NO soporta el endpoint /embeddings | Usar URL directa de OpenAI: `https://api.openai.com/v1` |
+| 3 | **pdf-parse v2 crash** | API cambió: requiere `new PDFParse()`, `Uint8Array`, `load()` | Verificar versión y usar nueva API |
+| 4 | **CLI code ejecutándose** | `require.main === module` NO funciona en código bundleado | NUNCA poner código CLI en módulos importables |
+| 5 | **bcrypt hash mismatch** | Hash generado en dev no existe en prod | Seed debe CREAR/ACTUALIZAR usuarios al inicio |
+| 6 | **Login 401 persistente** | Usuario en BD de dev pero no en prod | Seed idempotente que verifica y crea si no existe |
+
+---
+
+### Reglas de Código Obligatorias
+
+```typescript
+// ═══════════════════════════════════════════════════════════════════════════
+// REGLA 1: SIEMPRE usar fallbacks para API keys
+// ═══════════════════════════════════════════════════════════════════════════
+const OPENAI_API_KEY = process.env.AI_INTEGRATIONS_OPENAI_API_KEY
+  || process.env.OPENAI_API_KEY;
+
+if (!OPENAI_API_KEY) {
+  console.error('[FATAL] No hay API key de OpenAI configurada');
+  // NO lanzar error - dejar que el servidor inicie pero log claro
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// REGLA 2: SIEMPRE usar URL directa de OpenAI (NO usar proxy de Replit)
+// ═══════════════════════════════════════════════════════════════════════════
+const openai = new OpenAI({
+  apiKey: OPENAI_API_KEY,
+  baseURL: "https://api.openai.com/v1"  // ⚠️ CRÍTICO: URL directa
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// REGLA 3: NUNCA código CLI que se auto-ejecute en módulos
+// ═══════════════════════════════════════════════════════════════════════════
+// ❌ MAL - Se ejecuta cuando el bundle importa el módulo:
+if (require.main === module) {
+  runMyFunction();  // ¡Esto SE EJECUTA en producción!
+}
+
+// ✅ BIEN - Usar scripts separados en package.json:
+// "scripts": { "seed": "npx tsx server/scripts/seed-runner.ts" }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// REGLA 4: Seeds SIEMPRE idempotentes (verificar antes de crear)
+// ═══════════════════════════════════════════════════════════════════════════
+async function seedData() {
+  // SIEMPRE verificar si existe primero
+  const existing = await db.query.items.findFirst({
+    where: eq(items.uniqueField, value)
+  });
+
+  if (!existing) {
+    await db.insert(items).values({ ... });
+    console.log('[SEED] Creado:', value);
+  } else {
+    console.log('[SEED] Ya existe:', value);
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// REGLA 5: Errores en seeds NO deben detener el servidor
+// ═══════════════════════════════════════════════════════════════════════════
+try {
+  await runAllSeeds();
+} catch (error) {
+  console.error('[SEED] Error (no fatal):', error);
+  // El servidor DEBE continuar iniciando
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// REGLA 6: SIEMPRE validar que dependencias críticas estén correctas
+// ═══════════════════════════════════════════════════════════════════════════
+// pdf-parse v2 (API nueva):
+import PDFParse from 'pdf-parse';
+const parser = new PDFParse();
+const uint8Array = new Uint8Array(buffer);
+const result = await parser.load(uint8Array);
+
+// xlsx (verificar import correcto):
+import * as XLSX from 'xlsx';
+// NO: import XLSX from 'xlsx'; // Puede fallar según versión
+```
+
+---
+
+## 📋 OBJETIVOS DE ESTA FASE
+
+1. ✅ Cargar catálogo de 65 productos AIRpipe
+2. ✅ Sistema de categorías con campos personalizados
+3. ✅ Control de visibilidad por usuario
+4. ✅ Importación/exportación Excel
+5. ✅ Auditoría de cambios
+6. ✅ Todo con seeds automáticos e idempotentes
+
+---
+
+## TAREA 1: MIGRACIONES DE BASE DE DATOS
+
+Ejecutar en orden:
+
+```sql
+-- ═══════════════════════════════════════════════════════════════════════════
+-- 1. TABLA: product_categories (Categorías/Subcategorías de productos)
+-- ═══════════════════════════════════════════════════════════════════════════
+CREATE TABLE IF NOT EXISTS product_categories (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  name VARCHAR(100) NOT NULL UNIQUE,
+  slug VARCHAR(100) NOT NULL UNIQUE,
+  description TEXT,
+  icon VARCHAR(50),
+
+  -- Campos personalizados para esta categoría (JSON schema)
+  custom_fields JSONB DEFAULT '[]',
+
+  -- Configuración
+  is_active BOOLEAN DEFAULT true,
+  sort_order INTEGER DEFAULT 0,
+
+  -- Auditoría
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  created_by UUID REFERENCES distributors(id),
+  updated_by UUID REFERENCES distributors(id)
+);
+
+-- ═══════════════════════════════════════════════════════════════════════════
+-- 2. MODIFICAR TABLA: products (agregar categoría y campos)
+-- ═══════════════════════════════════════════════════════════════════════════
+ALTER TABLE products ADD COLUMN IF NOT EXISTS category_id UUID REFERENCES product_categories(id);
+ALTER TABLE products ADD COLUMN IF NOT EXISTS custom_data JSONB DEFAULT '{}';
+ALTER TABLE products ADD COLUMN IF NOT EXISTS updated_by UUID REFERENCES distributors(id);
+ALTER TABLE products ADD COLUMN IF NOT EXISTS dn INTEGER;
+ALTER TABLE products ADD COLUMN IF NOT EXISTS subcategoria VARCHAR(50);
+
+-- Índices para performance
+CREATE INDEX IF NOT EXISTS idx_products_category ON products(category_id);
+CREATE INDEX IF NOT EXISTS idx_products_codigo ON products(codigo);
+CREATE INDEX IF NOT EXISTS idx_products_dn ON products(dn);
+CREATE INDEX IF NOT EXISTS idx_product_categories_active ON product_categories(is_active);
+
+-- ═══════════════════════════════════════════════════════════════════════════
+-- 3. TABLA: category_visibility (Visibilidad por usuario)
+-- ═══════════════════════════════════════════════════════════════════════════
+CREATE TABLE IF NOT EXISTS category_visibility (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  category_id UUID NOT NULL REFERENCES product_categories(id) ON DELETE CASCADE,
+  user_id UUID NOT NULL REFERENCES distributors(id) ON DELETE CASCADE,
+  is_visible BOOLEAN DEFAULT true,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE(category_id, user_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_visibility_user ON category_visibility(user_id);
+CREATE INDEX IF NOT EXISTS idx_visibility_category ON category_visibility(category_id);
+
+-- ═══════════════════════════════════════════════════════════════════════════
+-- 4. TABLA: product_audit_log (Historial de cambios)
+-- ═══════════════════════════════════════════════════════════════════════════
+CREATE TABLE IF NOT EXISTS product_audit_log (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  entity_type VARCHAR(50) NOT NULL, -- 'product' o 'category'
+  entity_id UUID NOT NULL,
+  action VARCHAR(20) NOT NULL, -- 'create', 'update', 'delete', 'bulk_import'
+  changes JSONB, -- {field: {old: x, new: y}}
+  user_id UUID REFERENCES distributors(id),
+  user_email VARCHAR(255),
+  ip_address VARCHAR(50),
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_entity ON product_audit_log(entity_type, entity_id);
+CREATE INDEX IF NOT EXISTS idx_audit_created ON product_audit_log(created_at);
+CREATE INDEX IF NOT EXISTS idx_audit_user ON product_audit_log(user_id);
+
+-- ═══════════════════════════════════════════════════════════════════════════
+-- 5. TABLA: bulk_import_logs (Historial de cargas masivas)
+-- ═══════════════════════════════════════════════════════════════════════════
+CREATE TABLE IF NOT EXISTS bulk_import_logs (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  category_id UUID NOT NULL REFERENCES product_categories(id),
+  file_name VARCHAR(255),
+  total_rows INTEGER DEFAULT 0,
+  created_count INTEGER DEFAULT 0,
+  updated_count INTEGER DEFAULT 0,
+  deleted_count INTEGER DEFAULT 0,
+  error_count INTEGER DEFAULT 0,
+  errors JSONB DEFAULT '[]',
+  status VARCHAR(20) DEFAULT 'pending', -- 'pending', 'processing', 'completed', 'failed'
+  user_id UUID REFERENCES distributors(id),
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  completed_at TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_import_category ON bulk_import_logs(category_id);
+CREATE INDEX IF NOT EXISTS idx_import_status ON bulk_import_logs(status);
+
+-- ═══════════════════════════════════════════════════════════════════════════
+-- 6. INSERTAR CATEGORÍA AIRPIPE (seed inicial)
+-- ═══════════════════════════════════════════════════════════════════════════
+INSERT INTO product_categories (name, slug, description, icon, custom_fields, sort_order)
+VALUES (
+  'Tubería AIRpipe',
+  'airpipe',
+  'Sistema de tubería de aluminio para aire comprimido',
+  'pipe',
+  '[
+    {"name": "dn", "label": "Diámetro Nominal (DN)", "type": "number", "required": true},
+    {"name": "od_mm", "label": "Diámetro Exterior (mm)", "type": "number", "required": false},
+    {"name": "id_mm", "label": "Diámetro Interior (mm)", "type": "number", "required": false},
+    {"name": "max_pressure_psi", "label": "Presión Máxima (PSI)", "type": "number", "required": false},
+    {"name": "length_m", "label": "Longitud (m)", "type": "number", "required": false}
+  ]'::jsonb,
+  1
+) ON CONFLICT (slug) DO NOTHING;
+```
+
+---
+
+## TAREA 2: ACTUALIZAR SCHEMA DE DRIZZLE
+
+Agregar/verificar en `shared/schema.ts`:
+
+```typescript
+// shared/schema.ts
+
+import { pgTable, uuid, varchar, text, decimal, integer, boolean, timestamp, jsonb } from 'drizzle-orm/pg-core';
+
+// ═══════════════════════════════════════════════════════════════════════════
+// CATEGORÍAS DE PRODUCTOS
+// ═══════════════════════════════════════════════════════════════════════════
+export const productCategories = pgTable("product_categories", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  name: varchar("name", { length: 100 }).notNull().unique(),
+  slug: varchar("slug", { length: 100 }).notNull().unique(),
+  description: text("description"),
+  icon: varchar("icon", { length: 50 }),
+  customFields: jsonb("custom_fields").default([]),
+  isActive: boolean("is_active").default(true),
+  sortOrder: integer("sort_order").default(0),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+  createdBy: uuid("created_by").references(() => distributors.id),
+  updatedBy: uuid("updated_by").references(() => distributors.id),
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// PRODUCTOS
+// ═══════════════════════════════════════════════════════════════════════════
+export const products = pgTable("products", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  codigo: varchar("codigo", { length: 50 }).notNull().unique(),
+  descripcion: text("descripcion").notNull(),
+  dn: integer("dn"),
+  categoria: varchar("categoria", { length: 50 }),
+  subcategoria: varchar("subcategoria", { length: 50 }),
+  precioLista: decimal("precio_lista", { precision: 10, scale: 2 }).notNull(),
+  unidad: varchar("unidad", { length: 20 }).default("pieza"),
+  isActive: boolean("is_active").default(true),
+  customData: jsonb("custom_data").default({}),
+  categoryId: uuid("category_id").references(() => productCategories.id),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+  updatedBy: uuid("updated_by").references(() => distributors.id),
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// VISIBILIDAD DE CATEGORÍAS
+// ═══════════════════════════════════════════════════════════════════════════
+export const categoryVisibility = pgTable("category_visibility", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  categoryId: uuid("category_id").notNull().references(() => productCategories.id, { onDelete: 'cascade' }),
+  userId: uuid("user_id").notNull().references(() => distributors.id, { onDelete: 'cascade' }),
+  isVisible: boolean("is_visible").default(true),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// AUDITORÍA DE PRODUCTOS
+// ═══════════════════════════════════════════════════════════════════════════
+export const productAuditLog = pgTable("product_audit_log", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  entityType: varchar("entity_type", { length: 50 }).notNull(),
+  entityId: uuid("entity_id").notNull(),
+  action: varchar("action", { length: 20 }).notNull(),
+  changes: jsonb("changes"),
+  userId: uuid("user_id").references(() => distributors.id),
+  userEmail: varchar("user_email", { length: 255 }),
+  ipAddress: varchar("ip_address", { length: 50 }),
+  createdAt: timestamp("created_at").defaultNow(),
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// LOGS DE IMPORTACIÓN
+// ═══════════════════════════════════════════════════════════════════════════
+export const bulkImportLogs = pgTable("bulk_import_logs", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  categoryId: uuid("category_id").notNull().references(() => productCategories.id),
+  fileName: varchar("file_name", { length: 255 }),
+  totalRows: integer("total_rows").default(0),
+  createdCount: integer("created_count").default(0),
+  updatedCount: integer("updated_count").default(0),
+  deletedCount: integer("deleted_count").default(0),
+  errorCount: integer("error_count").default(0),
+  errors: jsonb("errors").default([]),
+  status: varchar("status", { length: 20 }).default("pending"),
+  userId: uuid("user_id").references(() => distributors.id),
+  createdAt: timestamp("created_at").defaultNow(),
+  completedAt: timestamp("completed_at"),
+});
+```
+
+---
+
+## TAREA 3: SEED DE PRODUCTOS AIRPIPE (65 productos)
+
+Crear `server/seeds/seed-products.ts`:
+
+```typescript
+// server/seeds/seed-products.ts
+// ⚠️ IMPORTANTE: Este archivo SOLO exporta funciones
+// ⚠️ NO debe tener código que se auto-ejecute
+
+import { db } from '../db';
+import { products, productCategories } from '@shared/schema';
+import { eq } from 'drizzle-orm';
+
+// ═══════════════════════════════════════════════════════════════════════════
+// CATÁLOGO COMPLETO DE PRODUCTOS AIRPIPE (65 productos)
+// ═══════════════════════════════════════════════════════════════════════════
+const AIRPIPE_PRODUCTS = [
+  // ─────────────────────────────────────────────────────────────────────────
+  // TUBERÍA RECTA (9 productos)
+  // ─────────────────────────────────────────────────────────────────────────
+  { codigo: 'AP-T20-580', descripcion: 'Tubería AIRpipe DN20 (3/4") - Tramo 5.8m', dn: 20, categoria: 'tuberia', subcategoria: 'recta', od_mm: 25.0, id_mm: 21.2, length_m: 5.8, max_pressure_psi: 232, precio_lista: 45.00, unidad: 'tramo' },
+  { codigo: 'AP-T25-580', descripcion: 'Tubería AIRpipe DN25 (1") - Tramo 5.8m', dn: 25, categoria: 'tuberia', subcategoria: 'recta', od_mm: 32.0, id_mm: 28.0, length_m: 5.8, max_pressure_psi: 232, precio_lista: 58.00, unidad: 'tramo' },
+  { codigo: 'AP-T40-580', descripcion: 'Tubería AIRpipe DN40 (1-1/2") - Tramo 5.8m', dn: 40, categoria: 'tuberia', subcategoria: 'recta', od_mm: 40.0, id_mm: 35.9, length_m: 5.8, max_pressure_psi: 232, precio_lista: 85.00, unidad: 'tramo' },
+  { codigo: 'AP-T50-580', descripcion: 'Tubería AIRpipe DN50 (2") - Tramo 5.8m', dn: 50, categoria: 'tuberia', subcategoria: 'recta', od_mm: 50.1, id_mm: 45.7, length_m: 5.8, max_pressure_psi: 232, precio_lista: 110.00, unidad: 'tramo' },
+  { codigo: 'AP-T63-580', descripcion: 'Tubería AIRpipe DN63 (2-1/2") - Tramo 5.8m', dn: 63, categoria: 'tuberia', subcategoria: 'recta', od_mm: 63.0, id_mm: 58.2, length_m: 5.8, max_pressure_psi: 232, precio_lista: 145.00, unidad: 'tramo' },
+  { codigo: 'AP-T80-580', descripcion: 'Tubería AIRpipe DN80 (3") - Tramo 5.8m', dn: 80, categoria: 'tuberia', subcategoria: 'recta', od_mm: 80.0, id_mm: 74.8, length_m: 5.8, max_pressure_psi: 232, precio_lista: 195.00, unidad: 'tramo' },
+  { codigo: 'AP-T100-580', descripcion: 'Tubería AIRpipe DN100 (4") - Tramo 5.8m', dn: 100, categoria: 'tuberia', subcategoria: 'recta', od_mm: 100.0, id_mm: 94.4, length_m: 5.8, max_pressure_psi: 232, precio_lista: 280.00, unidad: 'tramo' },
+  { codigo: 'AP-T150-580', descripcion: 'Tubería AIRpipe DN150 (6") - Tramo 5.8m', dn: 150, categoria: 'tuberia', subcategoria: 'recta', od_mm: 160.0, id_mm: 153.6, length_m: 5.8, max_pressure_psi: 232, precio_lista: 450.00, unidad: 'tramo' },
+  { codigo: 'AP-T200-580', descripcion: 'Tubería AIRpipe DN200 (8") - Tramo 5.8m', dn: 200, categoria: 'tuberia', subcategoria: 'recta', od_mm: 200.0, id_mm: 193.2, length_m: 5.8, max_pressure_psi: 232, precio_lista: 650.00, unidad: 'tramo' },
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // CODOS 90° (7 productos)
+  // ─────────────────────────────────────────────────────────────────────────
+  { codigo: 'AP-C90-20', descripcion: 'Codo 90° AIRpipe DN20 (3/4")', dn: 20, categoria: 'conexion', subcategoria: 'codo_90', precio_lista: 12.00, unidad: 'pieza' },
+  { codigo: 'AP-C90-25', descripcion: 'Codo 90° AIRpipe DN25 (1")', dn: 25, categoria: 'conexion', subcategoria: 'codo_90', precio_lista: 15.00, unidad: 'pieza' },
+  { codigo: 'AP-C90-40', descripcion: 'Codo 90° AIRpipe DN40 (1-1/2")', dn: 40, categoria: 'conexion', subcategoria: 'codo_90', precio_lista: 22.00, unidad: 'pieza' },
+  { codigo: 'AP-C90-50', descripcion: 'Codo 90° AIRpipe DN50 (2")', dn: 50, categoria: 'conexion', subcategoria: 'codo_90', precio_lista: 28.00, unidad: 'pieza' },
+  { codigo: 'AP-C90-63', descripcion: 'Codo 90° AIRpipe DN63 (2-1/2")', dn: 63, categoria: 'conexion', subcategoria: 'codo_90', precio_lista: 38.00, unidad: 'pieza' },
+  { codigo: 'AP-C90-80', descripcion: 'Codo 90° AIRpipe DN80 (3")', dn: 80, categoria: 'conexion', subcategoria: 'codo_90', precio_lista: 52.00, unidad: 'pieza' },
+  { codigo: 'AP-C90-100', descripcion: 'Codo 90° AIRpipe DN100 (4")', dn: 100, categoria: 'conexion', subcategoria: 'codo_90', precio_lista: 75.00, unidad: 'pieza' },
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // CODOS 45° (7 productos)
+  // ─────────────────────────────────────────────────────────────────────────
+  { codigo: 'AP-C45-20', descripcion: 'Codo 45° AIRpipe DN20 (3/4")', dn: 20, categoria: 'conexion', subcategoria: 'codo_45', precio_lista: 10.00, unidad: 'pieza' },
+  { codigo: 'AP-C45-25', descripcion: 'Codo 45° AIRpipe DN25 (1")', dn: 25, categoria: 'conexion', subcategoria: 'codo_45', precio_lista: 13.00, unidad: 'pieza' },
+  { codigo: 'AP-C45-40', descripcion: 'Codo 45° AIRpipe DN40 (1-1/2")', dn: 40, categoria: 'conexion', subcategoria: 'codo_45', precio_lista: 18.00, unidad: 'pieza' },
+  { codigo: 'AP-C45-50', descripcion: 'Codo 45° AIRpipe DN50 (2")', dn: 50, categoria: 'conexion', subcategoria: 'codo_45', precio_lista: 24.00, unidad: 'pieza' },
+  { codigo: 'AP-C45-63', descripcion: 'Codo 45° AIRpipe DN63 (2-1/2")', dn: 63, categoria: 'conexion', subcategoria: 'codo_45', precio_lista: 32.00, unidad: 'pieza' },
+  { codigo: 'AP-C45-80', descripcion: 'Codo 45° AIRpipe DN80 (3")', dn: 80, categoria: 'conexion', subcategoria: 'codo_45', precio_lista: 45.00, unidad: 'pieza' },
+  { codigo: 'AP-C45-100', descripcion: 'Codo 45° AIRpipe DN100 (4")', dn: 100, categoria: 'conexion', subcategoria: 'codo_45', precio_lista: 65.00, unidad: 'pieza' },
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // TEES (7 productos)
+  // ─────────────────────────────────────────────────────────────────────────
+  { codigo: 'AP-TEE-20', descripcion: 'Tee AIRpipe DN20 (3/4")', dn: 20, categoria: 'conexion', subcategoria: 'tee', precio_lista: 18.00, unidad: 'pieza' },
+  { codigo: 'AP-TEE-25', descripcion: 'Tee AIRpipe DN25 (1")', dn: 25, categoria: 'conexion', subcategoria: 'tee', precio_lista: 22.00, unidad: 'pieza' },
+  { codigo: 'AP-TEE-40', descripcion: 'Tee AIRpipe DN40 (1-1/2")', dn: 40, categoria: 'conexion', subcategoria: 'tee', precio_lista: 32.00, unidad: 'pieza' },
+  { codigo: 'AP-TEE-50', descripcion: 'Tee AIRpipe DN50 (2")', dn: 50, categoria: 'conexion', subcategoria: 'tee', precio_lista: 42.00, unidad: 'pieza' },
+  { codigo: 'AP-TEE-63', descripcion: 'Tee AIRpipe DN63 (2-1/2")', dn: 63, categoria: 'conexion', subcategoria: 'tee', precio_lista: 55.00, unidad: 'pieza' },
+  { codigo: 'AP-TEE-80', descripcion: 'Tee AIRpipe DN80 (3")', dn: 80, categoria: 'conexion', subcategoria: 'tee', precio_lista: 75.00, unidad: 'pieza' },
+  { codigo: 'AP-TEE-100', descripcion: 'Tee AIRpipe DN100 (4")', dn: 100, categoria: 'conexion', subcategoria: 'tee', precio_lista: 105.00, unidad: 'pieza' },
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // QUICK DROPS (4 productos)
+  // ─────────────────────────────────────────────────────────────────────────
+  { codigo: 'AP-QD-20', descripcion: 'Quick Drop AIRpipe DN20 (3/4")', dn: 20, categoria: 'conexion', subcategoria: 'quick_drop', precio_lista: 45.00, unidad: 'pieza' },
+  { codigo: 'AP-QD-25', descripcion: 'Quick Drop AIRpipe DN25 (1")', dn: 25, categoria: 'conexion', subcategoria: 'quick_drop', precio_lista: 52.00, unidad: 'pieza' },
+  { codigo: 'AP-QD-40', descripcion: 'Quick Drop AIRpipe DN40 (1-1/2")', dn: 40, categoria: 'conexion', subcategoria: 'quick_drop', precio_lista: 68.00, unidad: 'pieza' },
+  { codigo: 'AP-QD-50', descripcion: 'Quick Drop AIRpipe DN50 (2")', dn: 50, categoria: 'conexion', subcategoria: 'quick_drop', precio_lista: 85.00, unidad: 'pieza' },
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // COPLES (7 productos)
+  // ─────────────────────────────────────────────────────────────────────────
+  { codigo: 'AP-COP-20', descripcion: 'Cople Unión AIRpipe DN20 (3/4")', dn: 20, categoria: 'conexion', subcategoria: 'cople', precio_lista: 8.00, unidad: 'pieza' },
+  { codigo: 'AP-COP-25', descripcion: 'Cople Unión AIRpipe DN25 (1")', dn: 25, categoria: 'conexion', subcategoria: 'cople', precio_lista: 10.00, unidad: 'pieza' },
+  { codigo: 'AP-COP-40', descripcion: 'Cople Unión AIRpipe DN40 (1-1/2")', dn: 40, categoria: 'conexion', subcategoria: 'cople', precio_lista: 14.00, unidad: 'pieza' },
+  { codigo: 'AP-COP-50', descripcion: 'Cople Unión AIRpipe DN50 (2")', dn: 50, categoria: 'conexion', subcategoria: 'cople', precio_lista: 18.00, unidad: 'pieza' },
+  { codigo: 'AP-COP-63', descripcion: 'Cople Unión AIRpipe DN63 (2-1/2")', dn: 63, categoria: 'conexion', subcategoria: 'cople', precio_lista: 24.00, unidad: 'pieza' },
+  { codigo: 'AP-COP-80', descripcion: 'Cople Unión AIRpipe DN80 (3")', dn: 80, categoria: 'conexion', subcategoria: 'cople', precio_lista: 32.00, unidad: 'pieza' },
+  { codigo: 'AP-COP-100', descripcion: 'Cople Unión AIRpipe DN100 (4")', dn: 100, categoria: 'conexion', subcategoria: 'cople', precio_lista: 45.00, unidad: 'pieza' },
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // REDUCCIONES (6 productos)
+  // ─────────────────────────────────────────────────────────────────────────
+  { codigo: 'AP-RED-25-20', descripcion: 'Reducción AIRpipe DN25 a DN20', dn: 25, categoria: 'conexion', subcategoria: 'reduccion', precio_lista: 15.00, unidad: 'pieza' },
+  { codigo: 'AP-RED-40-25', descripcion: 'Reducción AIRpipe DN40 a DN25', dn: 40, categoria: 'conexion', subcategoria: 'reduccion', precio_lista: 18.00, unidad: 'pieza' },
+  { codigo: 'AP-RED-50-40', descripcion: 'Reducción AIRpipe DN50 a DN40', dn: 50, categoria: 'conexion', subcategoria: 'reduccion', precio_lista: 22.00, unidad: 'pieza' },
+  { codigo: 'AP-RED-63-50', descripcion: 'Reducción AIRpipe DN63 a DN50', dn: 63, categoria: 'conexion', subcategoria: 'reduccion', precio_lista: 28.00, unidad: 'pieza' },
+  { codigo: 'AP-RED-80-63', descripcion: 'Reducción AIRpipe DN80 a DN63', dn: 80, categoria: 'conexion', subcategoria: 'reduccion', precio_lista: 35.00, unidad: 'pieza' },
+  { codigo: 'AP-RED-100-80', descripcion: 'Reducción AIRpipe DN100 a DN80', dn: 100, categoria: 'conexion', subcategoria: 'reduccion', precio_lista: 48.00, unidad: 'pieza' },
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // BRIDAS (4 productos)
+  // ─────────────────────────────────────────────────────────────────────────
+  { codigo: 'AP-BRI-20', descripcion: 'Brida AIRpipe DN20 (3/4")', dn: 20, categoria: 'accesorio', subcategoria: 'brida', precio_lista: 25.00, unidad: 'pieza' },
+  { codigo: 'AP-BRI-25', descripcion: 'Brida AIRpipe DN25 (1")', dn: 25, categoria: 'accesorio', subcategoria: 'brida', precio_lista: 28.00, unidad: 'pieza' },
+  { codigo: 'AP-BRI-40', descripcion: 'Brida AIRpipe DN40 (1-1/2")', dn: 40, categoria: 'accesorio', subcategoria: 'brida', precio_lista: 35.00, unidad: 'pieza' },
+  { codigo: 'AP-BRI-50', descripcion: 'Brida AIRpipe DN50 (2")', dn: 50, categoria: 'accesorio', subcategoria: 'brida', precio_lista: 42.00, unidad: 'pieza' },
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // SOPORTES (7 productos)
+  // ─────────────────────────────────────────────────────────────────────────
+  { codigo: 'AP-SOP-20', descripcion: 'Soporte de pared AIRpipe DN20 (3/4")', dn: 20, categoria: 'accesorio', subcategoria: 'soporte', precio_lista: 8.00, unidad: 'pieza' },
+  { codigo: 'AP-SOP-25', descripcion: 'Soporte de pared AIRpipe DN25 (1")', dn: 25, categoria: 'accesorio', subcategoria: 'soporte', precio_lista: 9.00, unidad: 'pieza' },
+  { codigo: 'AP-SOP-40', descripcion: 'Soporte de pared AIRpipe DN40 (1-1/2")', dn: 40, categoria: 'accesorio', subcategoria: 'soporte', precio_lista: 12.00, unidad: 'pieza' },
+  { codigo: 'AP-SOP-50', descripcion: 'Soporte de pared AIRpipe DN50 (2")', dn: 50, categoria: 'accesorio', subcategoria: 'soporte', precio_lista: 15.00, unidad: 'pieza' },
+  { codigo: 'AP-SOP-63', descripcion: 'Soporte de pared AIRpipe DN63 (2-1/2")', dn: 63, categoria: 'accesorio', subcategoria: 'soporte', precio_lista: 18.00, unidad: 'pieza' },
+  { codigo: 'AP-SOP-80', descripcion: 'Soporte de pared AIRpipe DN80 (3")', dn: 80, categoria: 'accesorio', subcategoria: 'soporte', precio_lista: 22.00, unidad: 'pieza' },
+  { codigo: 'AP-SOP-100', descripcion: 'Soporte de pared AIRpipe DN100 (4")', dn: 100, categoria: 'accesorio', subcategoria: 'soporte', precio_lista: 28.00, unidad: 'pieza' },
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // VÁLVULAS DE BOLA (7 productos)
+  // ─────────────────────────────────────────────────────────────────────────
+  { codigo: 'AP-VB-20', descripcion: 'Válvula de Bola AIRpipe DN20 (3/4")', dn: 20, categoria: 'valvula', subcategoria: 'bola', precio_lista: 45.00, unidad: 'pieza' },
+  { codigo: 'AP-VB-25', descripcion: 'Válvula de Bola AIRpipe DN25 (1")', dn: 25, categoria: 'valvula', subcategoria: 'bola', precio_lista: 55.00, unidad: 'pieza' },
+  { codigo: 'AP-VB-40', descripcion: 'Válvula de Bola AIRpipe DN40 (1-1/2")', dn: 40, categoria: 'valvula', subcategoria: 'bola', precio_lista: 75.00, unidad: 'pieza' },
+  { codigo: 'AP-VB-50', descripcion: 'Válvula de Bola AIRpipe DN50 (2")', dn: 50, categoria: 'valvula', subcategoria: 'bola', precio_lista: 95.00, unidad: 'pieza' },
+  { codigo: 'AP-VB-63', descripcion: 'Válvula de Bola AIRpipe DN63 (2-1/2")', dn: 63, categoria: 'valvula', subcategoria: 'bola', precio_lista: 125.00, unidad: 'pieza' },
+  { codigo: 'AP-VB-80', descripcion: 'Válvula de Bola AIRpipe DN80 (3")', dn: 80, categoria: 'valvula', subcategoria: 'bola', precio_lista: 165.00, unidad: 'pieza' },
+  { codigo: 'AP-VB-100', descripcion: 'Válvula de Bola AIRpipe DN100 (4")', dn: 100, categoria: 'valvula', subcategoria: 'bola', precio_lista: 225.00, unidad: 'pieza' },
+];
+
+/**
+ * Seed de productos - IDEMPOTENTE
+ * @returns Estadísticas de creación/actualización
+ */
+export async function seedProducts(): Promise<{ created: number; updated: number; skipped: number }> {
+  console.log('[SEED-PRODUCTS] Iniciando seed de productos AIRpipe...');
+
+  let created = 0;
+  let updated = 0;
+  let skipped = 0;
+
+  // Obtener categoría AIRpipe
+  const airpipeCategory = await db.query.productCategories.findFirst({
+    where: eq(productCategories.slug, 'airpipe')
+  });
+
+  const categoryId = airpipeCategory?.id;
+
+  for (const product of AIRPIPE_PRODUCTS) {
+    try {
+      // Verificar si el producto ya existe
+      const existing = await db.query.products.findFirst({
+        where: eq(products.codigo, product.codigo)
+      });
+
+      if (existing) {
+        // Solo actualizar si el precio cambió
+        if (Number(existing.precioLista) !== product.precio_lista) {
+          await db.update(products)
+            .set({
+              descripcion: product.descripcion,
+              precioLista: String(product.precio_lista),
+              dn: product.dn,
+              categoria: product.categoria,
+              subcategoria: product.subcategoria,
+              categoryId: categoryId,
+              customData: {
+                od_mm: product.od_mm,
+                id_mm: product.id_mm,
+                length_m: product.length_m,
+                max_pressure_psi: product.max_pressure_psi,
+              },
+              updatedAt: new Date(),
+            })
+            .where(eq(products.codigo, product.codigo));
+          updated++;
+          console.log(`[SEED-PRODUCTS] Actualizado: ${product.codigo}`);
+        } else {
+          skipped++;
+        }
+      } else {
+        // Crear nuevo producto
+        await db.insert(products).values({
+          codigo: product.codigo,
+          descripcion: product.descripcion,
+          dn: product.dn,
+          categoria: product.categoria,
+          subcategoria: product.subcategoria,
+          precioLista: String(product.precio_lista),
+          unidad: product.unidad || 'pieza',
+          isActive: true,
+          categoryId: categoryId,
+          customData: {
+            od_mm: product.od_mm,
+            id_mm: product.id_mm,
+            length_m: product.length_m,
+            max_pressure_psi: product.max_pressure_psi,
+          },
+        });
+        created++;
+        console.log(`[SEED-PRODUCTS] Creado: ${product.codigo}`);
+      }
+    } catch (error) {
+      console.error(`[SEED-PRODUCTS] Error con ${product.codigo}:`, error);
+    }
+  }
+
+  console.log(`[SEED-PRODUCTS] ✅ Completado: ${created} creados, ${updated} actualizados, ${skipped} sin cambios`);
+  return { created, updated, skipped };
+}
+
+// ⚠️ NO incluir código de auto-ejecución aquí
+// Este módulo debe ser importado desde el seed principal
+```
+
+---
+
+## TAREA 4: SEED PRINCIPAL (Orquestador)
+
+Crear `server/seeds/index.ts`:
+
+```typescript
+// server/seeds/index.ts
+// ⚠️ Este es el ÚNICO punto de entrada para todos los seeds
+
+import { seedProducts } from './seed-products';
+import { ensureSuperAdmin } from './seed-users';
+import bcrypt from 'bcrypt';
+import { db } from '../db';
+import { users } from '@shared/schema';
+import { eq } from 'drizzle-orm';
+
+/**
+ * Asegurar que existe el superadmin
+ */
+export async function ensureSuperAdmin(): Promise<void> {
+  const ADMIN_EMAIL = 'jmq73@icloud.com';
+  const ADMIN_PASSWORD = 'Admin123!';
+
+  try {
+    const existing = await db.query.users.findFirst({
+      where: eq(users.email, ADMIN_EMAIL)
+    });
+
+    if (!existing) {
+      const hash = await bcrypt.hash(ADMIN_PASSWORD, 10);
+      await db.insert(users).values({
+        email: ADMIN_EMAIL,
+        passwordHash: hash,
+        firstName: 'Jesus',
+        lastName: 'Admin',
+        companyName: 'Proair JM',
+        role: 'superadmin',
+        status: 'active',
+        isActive: true,
+      });
+      console.log('[SEED-USERS] ✅ Superadmin creado:', ADMIN_EMAIL);
+    } else {
+      // Verificar que el password funciona
+      const isValid = await bcrypt.compare(ADMIN_PASSWORD, existing.passwordHash || '');
+      if (!isValid) {
+        // Regenerar hash
+        const newHash = await bcrypt.hash(ADMIN_PASSWORD, 10);
+        await db.update(users)
+          .set({ passwordHash: newHash, status: 'active', isActive: true })
+          .where(eq(users.email, ADMIN_EMAIL));
+        console.log('[SEED-USERS] ✅ Password de superadmin actualizado');
+      } else {
+        console.log('[SEED-USERS] ✓ Superadmin verificado:', ADMIN_EMAIL);
+      }
+    }
+  } catch (error) {
+    console.error('[SEED-USERS] Error:', error);
+  }
+}
+
+/**
+ * Ejecutar todos los seeds
+ * ⚠️ CRÍTICO: Los errores NO deben detener el servidor
+ */
+export async function runAllSeeds(): Promise<void> {
+  console.log('════════════════════════════════════════════════════════════════');
+  console.log('[SEEDS] Ejecutando seeds de producción...');
+  console.log('════════════════════════════════════════════════════════════════');
+
+  try {
+    // 1. Asegurar superadmin
+    console.log('\n[SEEDS] 1/2 - Verificando superadmin...');
+    await ensureSuperAdmin();
+
+    // 2. Cargar productos
+    console.log('\n[SEEDS] 2/2 - Verificando productos...');
+    const productResult = await seedProducts();
+
+    console.log('\n════════════════════════════════════════════════════════════════');
+    console.log('[SEEDS] ✅ Seeds completados exitosamente');
+    console.log(`        - Productos: ${productResult.created} nuevos, ${productResult.updated} actualizados`);
+    console.log('════════════════════════════════════════════════════════════════\n');
+
+  } catch (error) {
+    // ⚠️ CRÍTICO: NO lanzar error - el servidor debe iniciar
+    console.error('[SEEDS] ❌ Error en seeds (no fatal):', error);
+  }
+}
+```
+
+---
+
+## TAREA 5: INTEGRAR SEEDS EN INICIO DEL SERVIDOR
+
+Modificar `server/index.ts`:
+
+```typescript
+// server/index.ts
+
+import express from 'express';
+import { runAllSeeds } from './seeds';
+// ... otros imports
+
+const app = express();
+const PORT = process.env.PORT || 5000;
+
+// ... middleware setup
+
+async function startServer() {
+  try {
+    // 1. Conectar a base de datos
+    console.log('[SERVER] Conectando a base de datos...');
+    // await db.connect(); // Si es necesario
+
+    // 2. ⚠️ CRÍTICO: Ejecutar seeds DESPUÉS de conectar a BD
+    //    pero ANTES de empezar a escuchar requests
+    await runAllSeeds();
+
+    // 3. Configurar rutas
+    // app.use('/api/...', routes);
+
+    // 4. Iniciar servidor
+    app.listen(PORT, () => {
+      console.log(`[SERVER] ✅ Servidor iniciado en puerto ${PORT}`);
+      console.log(`[SERVER] URL: http://localhost:${PORT}`);
+    });
+
+  } catch (error) {
+    console.error('[SERVER] ❌ Error fatal iniciando servidor:', error);
+    process.exit(1);
+  }
+}
+
+startServer();
+```
+
+---
+
+## TAREA 6: SERVICIO DE CATEGORÍAS
+
+Crear `server/services/products/category-service.ts`:
+
+```typescript
+// server/services/products/category-service.ts
+
+import { db } from '../../db';
+import { productCategories, categoryVisibility, productAuditLog, users } from '@shared/schema';
+import { eq, and } from 'drizzle-orm';
+
+interface CustomField {
+  name: string;
+  label: string;
+  type: 'text' | 'number' | 'boolean' | 'select';
+  required: boolean;
+  options?: string[];
+}
+
+interface Category {
+  id: string;
+  name: string;
+  slug: string;
+  description?: string;
+  icon?: string;
+  customFields: CustomField[];
+  isActive: boolean;
+  sortOrder: number;
+  productCount?: number;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+/**
+ * Generar slug desde nombre
+ */
+function generateSlug(name: string): string {
+  return name
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '');
+}
+
+/**
+ * Obtener todas las categorías
+ */
+export async function getAllCategories(): Promise<Category[]> {
+  const result = await db.execute(`
+    SELECT
+      c.*,
+      (SELECT COUNT(*) FROM products WHERE category_id = c.id) as product_count
+    FROM product_categories c
+    ORDER BY c.sort_order, c.name
+  `);
+
+  return result.rows.map(mapCategory);
+}
+
+/**
+ * Obtener categorías visibles para un usuario
+ */
+export async function getVisibleCategories(userId: string, userRole: string): Promise<Category[]> {
+  // Superadmin ve todas
+  if (userRole === 'superadmin') {
+    return getAllCategories();
+  }
+
+  const result = await db.execute(`
+    SELECT
+      c.*,
+      (SELECT COUNT(*) FROM products WHERE category_id = c.id) as product_count
+    FROM product_categories c
+    LEFT JOIN category_visibility cv ON cv.category_id = c.id AND cv.user_id = $1
+    WHERE c.is_active = true
+      AND (cv.is_visible = true OR cv.id IS NULL)
+    ORDER BY c.sort_order, c.name
+  `, [userId]);
+
+  return result.rows.map(mapCategory);
+}
+
+/**
+ * Obtener una categoría por ID
+ */
+export async function getCategoryById(id: string): Promise<Category | null> {
+  const result = await db.execute(`
+    SELECT
+      c.*,
+      (SELECT COUNT(*) FROM products WHERE category_id = c.id) as product_count
+    FROM product_categories c
+    WHERE c.id = $1
+  `, [id]);
+
+  if (result.rows.length === 0) return null;
+  return mapCategory(result.rows[0]);
+}
+
+/**
+ * Obtener una categoría por slug
+ */
+export async function getCategoryBySlug(slug: string): Promise<Category | null> {
+  const result = await db.execute(`
+    SELECT
+      c.*,
+      (SELECT COUNT(*) FROM products WHERE category_id = c.id) as product_count
+    FROM product_categories c
+    WHERE c.slug = $1
+  `, [slug]);
+
+  if (result.rows.length === 0) return null;
+  return mapCategory(result.rows[0]);
+}
+
+/**
+ * Crear nueva categoría
+ */
+export async function createCategory(input: {
+  name: string;
+  description?: string;
+  icon?: string;
+  customFields: CustomField[];
+  userId: string;
+}): Promise<Category> {
+  const slug = generateSlug(input.name);
+
+  // Verificar slug único
+  const existing = await getCategoryBySlug(slug);
+  if (existing) {
+    throw new Error(`Ya existe una categoría con nombre similar: ${existing.name}`);
+  }
+
+  const result = await db.insert(productCategories).values({
+    name: input.name,
+    slug,
+    description: input.description,
+    icon: input.icon,
+    customFields: input.customFields,
+    createdBy: input.userId,
+    updatedBy: input.userId,
+  }).returning();
+
+  // Auditoría
+  await logAudit('category', result[0].id, 'create', null, input.userId);
+
+  return mapCategory({ ...result[0], product_count: 0 });
+}
+
+/**
+ * Actualizar categoría
+ */
+export async function updateCategory(id: string, input: {
+  name?: string;
+  description?: string;
+  icon?: string;
+  customFields?: CustomField[];
+  isActive?: boolean;
+  sortOrder?: number;
+  userId: string;
+}): Promise<Category> {
+  const current = await getCategoryById(id);
+  if (!current) {
+    throw new Error('Categoría no encontrada');
+  }
+
+  const updateData: any = {
+    updatedAt: new Date(),
+    updatedBy: input.userId,
+  };
+
+  const changes: Record<string, any> = {};
+
+  if (input.name && input.name !== current.name) {
+    updateData.name = input.name;
+    updateData.slug = generateSlug(input.name);
+    changes.name = { old: current.name, new: input.name };
+  }
+
+  if (input.description !== undefined) {
+    updateData.description = input.description;
+  }
+
+  if (input.icon !== undefined) {
+    updateData.icon = input.icon;
+  }
+
+  if (input.customFields !== undefined) {
+    updateData.customFields = input.customFields;
+    changes.customFields = { old: current.customFields, new: input.customFields };
+  }
+
+  if (input.isActive !== undefined) {
+    updateData.isActive = input.isActive;
+    changes.isActive = { old: current.isActive, new: input.isActive };
+  }
+
+  if (input.sortOrder !== undefined) {
+    updateData.sortOrder = input.sortOrder;
+  }
+
+  const result = await db.update(productCategories)
+    .set(updateData)
+    .where(eq(productCategories.id, id))
+    .returning();
+
+  // Auditoría
+  if (Object.keys(changes).length > 0) {
+    await logAudit('category', id, 'update', changes, input.userId);
+  }
+
+  return getCategoryById(id) as Promise<Category>;
+}
+
+/**
+ * Eliminar categoría (solo si no tiene productos)
+ */
+export async function deleteCategory(id: string, userId: string): Promise<boolean> {
+  const category = await getCategoryById(id);
+  if (!category) {
+    throw new Error('Categoría no encontrada');
+  }
+
+  if (category.productCount && category.productCount > 0) {
+    throw new Error(`No se puede eliminar: tiene ${category.productCount} productos asociados`);
+  }
+
+  await db.delete(categoryVisibility).where(eq(categoryVisibility.categoryId, id));
+  await db.delete(productCategories).where(eq(productCategories.id, id));
+
+  await logAudit('category', id, 'delete', { name: category.name }, userId);
+
+  return true;
+}
+
+/**
+ * Configurar visibilidad de categoría para un usuario
+ */
+export async function setCategoryVisibility(
+  categoryId: string,
+  userId: string,
+  isVisible: boolean
+): Promise<void> {
+  await db.execute(`
+    INSERT INTO category_visibility (category_id, user_id, is_visible)
+    VALUES ($1, $2, $3)
+    ON CONFLICT (category_id, user_id)
+    DO UPDATE SET is_visible = $3, updated_at = CURRENT_TIMESTAMP
+  `, [categoryId, userId, isVisible]);
+}
+
+/**
+ * Obtener usuarios con su configuración de visibilidad
+ */
+export async function getUsersWithVisibility(categoryId: string): Promise<any[]> {
+  const result = await db.execute(`
+    SELECT
+      d.id as user_id,
+      d.email,
+      d.company_name,
+      COALESCE(cv.is_visible, true) as is_visible
+    FROM distributors d
+    LEFT JOIN category_visibility cv ON cv.user_id = d.id AND cv.category_id = $1
+    WHERE d.role NOT IN ('superadmin')
+      AND d.is_active = true
+    ORDER BY d.company_name
+  `, [categoryId]);
+
+  return result.rows.map((row: any) => ({
+    userId: row.user_id,
+    email: row.email,
+    companyName: row.company_name,
+    isVisible: row.is_visible,
+  }));
+}
+
+/**
+ * Registrar en log de auditoría
+ */
+async function logAudit(
+  entityType: string,
+  entityId: string,
+  action: string,
+  changes: any,
+  userId: string
+): Promise<void> {
+  try {
+    const userResult = await db.execute(
+      'SELECT email FROM distributors WHERE id = $1',
+      [userId]
+    );
+    const userEmail = userResult.rows[0]?.email;
+
+    await db.insert(productAuditLog).values({
+      entityType,
+      entityId,
+      action,
+      changes,
+      userId,
+      userEmail,
+    });
+  } catch (error) {
+    console.error('[AUDIT] Error logging:', error);
+    // No lanzar error - auditoría no es crítica
+  }
+}
+
+function mapCategory(row: any): Category {
+  return {
+    id: row.id,
+    name: row.name,
+    slug: row.slug,
+    description: row.description,
+    icon: row.icon,
+    customFields: row.custom_fields || [],
+    isActive: row.is_active,
+    sortOrder: row.sort_order,
+    productCount: parseInt(row.product_count) || 0,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export const categoryService = {
+  getAllCategories,
+  getVisibleCategories,
+  getCategoryById,
+  getCategoryBySlug,
+  createCategory,
+  updateCategory,
+  deleteCategory,
+  setCategoryVisibility,
+  getUsersWithVisibility,
+};
+```
+
+---
+
+## TAREA 7: SERVICIO DE EXCEL
+
+Crear `server/services/products/excel-service.ts`:
+
+```typescript
+// server/services/products/excel-service.ts
+
+import * as XLSX from 'xlsx';
+import { db } from '../../db';
+import { products, bulkImportLogs, productAuditLog } from '@shared/schema';
+import { eq } from 'drizzle-orm';
+import { categoryService } from './category-service';
+
+interface ImportResult {
+  success: boolean;
+  totalRows: number;
+  created: number;
+  updated: number;
+  deleted: number;
+  errors: Array<{ row: number; field: string; message: string }>;
+}
+
+/**
+ * Generar plantilla Excel para una categoría
+ */
+export async function generateTemplate(categoryId: string): Promise<Buffer> {
+  const category = await categoryService.getCategoryById(categoryId);
+  if (!category) {
+    throw new Error('Categoría no encontrada');
+  }
+
+  // Obtener productos existentes
+  const productsResult = await db.execute(`
+    SELECT * FROM products WHERE category_id = $1 ORDER BY codigo
+  `, [categoryId]);
+
+  // Construir headers
+  const fixedFields = ['codigo', 'descripcion', 'precio_lista', 'is_active'];
+  const customFieldNames = category.customFields.map(f => f.name);
+  const allFields = [...fixedFields, ...customFieldNames];
+
+  // Labels amigables
+  const headerLabels: Record<string, string> = {
+    codigo: 'Código (SKU)',
+    descripcion: 'Descripción',
+    precio_lista: 'Precio Lista (USD)',
+    is_active: 'Activo (true/false)',
+  };
+
+  category.customFields.forEach(f => {
+    headerLabels[f.name] = f.label;
+  });
+
+  // Crear filas
+  const rows: any[] = [];
+
+  // Fila de instrucciones
+  rows.push({
+    codigo: '⚠️ INSTRUCCIONES: No modificar esta fila. Código es único. Para eliminar, poner "ELIMINAR" en descripción.',
+  });
+
+  // Fila de headers
+  const headerRow: any = {};
+  allFields.forEach(field => {
+    headerRow[field] = headerLabels[field] || field;
+  });
+  rows.push(headerRow);
+
+  // Productos existentes
+  productsResult.rows.forEach((product: any) => {
+    const row: any = {
+      codigo: product.codigo,
+      descripcion: product.descripcion,
+      precio_lista: product.precio_lista,
+      is_active: product.is_active ? 'true' : 'false',
+    };
+
+    const customData = product.custom_data || {};
+    customFieldNames.forEach(fieldName => {
+      row[fieldName] = customData[fieldName] ?? '';
+    });
+
+    rows.push(row);
+  });
+
+  // Filas vacías para nuevos productos
+  for (let i = 0; i < 20; i++) {
+    const emptyRow: any = {};
+    allFields.forEach(field => {
+      emptyRow[field] = '';
+    });
+    rows.push(emptyRow);
+  }
+
+  // Crear workbook
+  const worksheet = XLSX.utils.json_to_sheet(rows, { skipHeader: true });
+
+  worksheet['!cols'] = [
+    { wch: 15 },
+    { wch: 50 },
+    { wch: 15 },
+    { wch: 12 },
+    ...customFieldNames.map(() => ({ wch: 15 })),
+  ];
+
+  const workbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(workbook, worksheet, category.name.substring(0, 31));
+
+  // Hoja de referencia
+  const refSheet = XLSX.utils.aoa_to_sheet([
+    ['REFERENCIA DE CAMPOS'],
+    [''],
+    ['Campo', 'Tipo', 'Requerido', 'Descripción'],
+    ['codigo', 'texto', 'Sí', 'Código único del producto (SKU)'],
+    ['descripcion', 'texto', 'Sí', 'Descripción del producto'],
+    ['precio_lista', 'número', 'Sí', 'Precio de lista en USD'],
+    ['is_active', 'true/false', 'No', 'Si el producto está activo'],
+    ...category.customFields.map(f => [
+      f.name,
+      f.type,
+      f.required ? 'Sí' : 'No',
+      f.label
+    ]),
+    [''],
+    ['INSTRUCCIONES:'],
+    ['- Para CREAR: llenar una fila vacía con todos los campos requeridos'],
+    ['- Para ACTUALIZAR: modificar los valores en la fila existente'],
+    ['- Para ELIMINAR: escribir "ELIMINAR" en el campo descripcion'],
+  ]);
+
+  refSheet['!cols'] = [{ wch: 20 }, { wch: 15 }, { wch: 12 }, { wch: 50 }];
+  XLSX.utils.book_append_sheet(workbook, refSheet, 'Referencia');
+
+  return Buffer.from(XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' }));
+}
+
+/**
+ * Procesar archivo Excel importado
+ */
+export async function processImport(
+  categoryId: string,
+  fileBuffer: Buffer,
+  userId: string
+): Promise<ImportResult> {
+  const category = await categoryService.getCategoryById(categoryId);
+  if (!category) {
+    throw new Error('Categoría no encontrada');
+  }
+
+  // Leer Excel
+  const workbook = XLSX.read(fileBuffer, { type: 'buffer' });
+  const sheetName = workbook.SheetNames[0];
+  const worksheet = workbook.Sheets[sheetName];
+  const rawData = XLSX.utils.sheet_to_json(worksheet, { header: 1 }) as any[][];
+
+  // Saltar filas de instrucciones y headers
+  const dataRows = rawData.slice(2).filter((row: any[]) => row.length > 0 && row[0]);
+
+  const result: ImportResult = {
+    success: true,
+    totalRows: dataRows.length,
+    created: 0,
+    updated: 0,
+    deleted: 0,
+    errors: [],
+  };
+
+  // Campos
+  const fixedFields = ['codigo', 'descripcion', 'precio_lista', 'is_active'];
+  const customFieldNames = category.customFields.map(f => f.name);
+  const allFields = [...fixedFields, ...customFieldNames];
+
+  // Obtener productos existentes
+  const existingResult = await db.execute(
+    'SELECT codigo FROM products WHERE category_id = $1',
+    [categoryId]
+  );
+  const existingCodes = new Set(existingResult.rows.map((p: any) => p.codigo));
+
+  // Log de importación
+  const importLogResult = await db.insert(bulkImportLogs).values({
+    categoryId,
+    fileName: 'import.xlsx',
+    totalRows: dataRows.length,
+    status: 'processing',
+    userId,
+  }).returning();
+  const importLogId = importLogResult[0].id;
+
+  // Procesar cada fila
+  for (let i = 0; i < dataRows.length; i++) {
+    const row = dataRows[i];
+    const rowNum = i + 3;
+
+    try {
+      // Mapear valores
+      const data: Record<string, any> = {};
+      allFields.forEach((field, index) => {
+        data[field] = row[index];
+      });
+
+      if (!data.codigo) continue;
+
+      const codigo = String(data.codigo).trim();
+      const descripcion = String(data.descripcion || '').trim();
+
+      // Verificar eliminación
+      if (descripcion.toUpperCase() === 'ELIMINAR') {
+        if (existingCodes.has(codigo)) {
+          await db.execute(
+            'DELETE FROM products WHERE codigo = $1 AND category_id = $2',
+            [codigo, categoryId]
+          );
+          result.deleted++;
+        }
+        continue;
+      }
+
+      // Validar campos requeridos
+      if (!descripcion) {
+        result.errors.push({ row: rowNum, field: 'descripcion', message: 'Descripción es requerida' });
+        continue;
+      }
+
+      const precioLista = parseFloat(data.precio_lista);
+      if (isNaN(precioLista) || precioLista < 0) {
+        result.errors.push({ row: rowNum, field: 'precio_lista', message: 'Precio debe ser un número válido' });
+        continue;
+      }
+
+      // Procesar campos personalizados
+      const customData: Record<string, any> = {};
+      let hasCustomError = false;
+
+      for (const field of category.customFields) {
+        const value = data[field.name];
+
+        if (field.required && (value === undefined || value === null || value === '')) {
+          result.errors.push({ row: rowNum, field: field.name, message: `${field.label} es requerido` });
+          hasCustomError = true;
+          continue;
+        }
+
+        if (value !== undefined && value !== null && value !== '') {
+          if (field.type === 'number') {
+            const numValue = parseFloat(value);
+            if (isNaN(numValue)) {
+              result.errors.push({ row: rowNum, field: field.name, message: `${field.label} debe ser un número` });
+              hasCustomError = true;
+              continue;
+            }
+            customData[field.name] = numValue;
+          } else if (field.type === 'boolean') {
+            customData[field.name] = String(value).toLowerCase() === 'true';
+          } else {
+            customData[field.name] = String(value);
+          }
+        }
+      }
+
+      if (hasCustomError) continue;
+
+      const isActive = data.is_active === undefined || data.is_active === ''
+        ? true
+        : String(data.is_active).toLowerCase() === 'true';
+
+      // Crear o actualizar
+      if (existingCodes.has(codigo)) {
+        await db.execute(`
+          UPDATE products
+          SET descripcion = $1,
+              precio_lista = $2,
+              is_active = $3,
+              custom_data = $4,
+              updated_at = CURRENT_TIMESTAMP,
+              updated_by = $5
+          WHERE codigo = $6 AND category_id = $7
+        `, [descripcion, precioLista, isActive, JSON.stringify(customData), userId, codigo, categoryId]);
+
+        result.updated++;
+      } else {
+        await db.execute(`
+          INSERT INTO products (codigo, descripcion, precio_lista, is_active, category_id, custom_data, updated_by)
+          VALUES ($1, $2, $3, $4, $5, $6, $7)
+        `, [codigo, descripcion, precioLista, isActive, categoryId, JSON.stringify(customData), userId]);
+
+        result.created++;
+        existingCodes.add(codigo);
+      }
+
+    } catch (error: any) {
+      result.errors.push({ row: rowNum, field: 'general', message: error.message });
+    }
+  }
+
+  // Actualizar log
+  await db.update(bulkImportLogs)
+    .set({
+      status: result.errors.length > 0 ? 'completed_with_errors' : 'completed',
+      createdCount: result.created,
+      updatedCount: result.updated,
+      deletedCount: result.deleted,
+      errorCount: result.errors.length,
+      errors: result.errors,
+      completedAt: new Date(),
+    })
+    .where(eq(bulkImportLogs.id, importLogId));
+
+  result.success = result.errors.length === 0;
+  return result;
+}
+
+/**
+ * Obtener historial de importaciones
+ */
+export async function getImportHistory(categoryId: string, limit: number = 10): Promise<any[]> {
+  const result = await db.execute(`
+    SELECT
+      bil.*,
+      d.email as user_email
+    FROM bulk_import_logs bil
+    LEFT JOIN distributors d ON d.id = bil.user_id
+    WHERE bil.category_id = $1
+    ORDER BY bil.created_at DESC
+    LIMIT $2
+  `, [categoryId, limit]);
+
+  return result.rows;
+}
+
+export const excelService = {
+  generateTemplate,
+  processImport,
+  getImportHistory,
+};
+```
+
+---
+
+## TAREA 8: RUTAS DE API
+
+Crear `server/routes/categories.ts`:
+
+```typescript
+// server/routes/categories.ts
+
+import express from 'express';
+import multer from 'multer';
+import { categoryService } from '../services/products/category-service';
+import { excelService } from '../services/products/excel-service';
+
+const router = express.Router();
+const upload = multer({ storage: multer.memoryStorage() });
+
+// Middleware superadmin
+function requireSuperAdmin(req: any, res: any, next: any) {
+  if (req.user?.role !== 'superadmin') {
+    return res.status(403).json({ success: false, error: 'Acceso denegado. Solo superadmin.' });
+  }
+  next();
+}
+
+// ═══════════════════════════════════════════════════════════════
+// CATEGORÍAS
+// ═══════════════════════════════════════════════════════════════
+
+// GET /api/categories - Categorías visibles para el usuario
+router.get('/', async (req: any, res) => {
+  try {
+    const categories = await categoryService.getVisibleCategories(
+      req.user.id,
+      req.user.role
+    );
+    res.json({ success: true, categories });
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// GET /api/categories/all - Todas las categorías (superadmin)
+router.get('/all', requireSuperAdmin, async (req, res) => {
+  try {
+    const categories = await categoryService.getAllCategories();
+    res.json({ success: true, categories });
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// GET /api/categories/:id
+router.get('/:id', async (req, res) => {
+  try {
+    const category = await categoryService.getCategoryById(req.params.id);
+    if (!category) {
+      return res.status(404).json({ success: false, error: 'Categoría no encontrada' });
+    }
+    res.json({ success: true, category });
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// POST /api/categories - Crear (superadmin)
+router.post('/', requireSuperAdmin, async (req: any, res) => {
+  try {
+    const { name, description, icon, customFields } = req.body;
+
+    if (!name) {
+      return res.status(400).json({ success: false, error: 'Nombre es requerido' });
+    }
+
+    const category = await categoryService.createCategory({
+      name,
+      description,
+      icon,
+      customFields: customFields || [],
+      userId: req.user.id,
+    });
+
+    res.json({ success: true, category });
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// PUT /api/categories/:id - Actualizar (superadmin)
+router.put('/:id', requireSuperAdmin, async (req: any, res) => {
+  try {
+    const category = await categoryService.updateCategory(req.params.id, {
+      ...req.body,
+      userId: req.user.id,
+    });
+
+    res.json({ success: true, category });
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// DELETE /api/categories/:id - Eliminar (superadmin)
+router.delete('/:id', requireSuperAdmin, async (req: any, res) => {
+  try {
+    await categoryService.deleteCategory(req.params.id, req.user.id);
+    res.json({ success: true });
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// ═══════════════════════════════════════════════════════════════
+// VISIBILIDAD
+// ═══════════════════════════════════════════════════════════════
+
+// GET /api/categories/:id/visibility
+router.get('/:id/visibility', requireSuperAdmin, async (req, res) => {
+  try {
+    const users = await categoryService.getUsersWithVisibility(req.params.id);
+    res.json({ success: true, users });
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// POST /api/categories/:id/visibility
+router.post('/:id/visibility', requireSuperAdmin, async (req, res) => {
+  try {
+    const { userId, isVisible } = req.body;
+
+    if (!userId) {
+      return res.status(400).json({ success: false, error: 'userId es requerido' });
+    }
+
+    await categoryService.setCategoryVisibility(
+      req.params.id,
+      userId,
+      isVisible !== false
+    );
+
+    res.json({ success: true });
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// POST /api/categories/:id/visibility/bulk
+router.post('/:id/visibility/bulk', requireSuperAdmin, async (req, res) => {
+  try {
+    const { visibilitySettings } = req.body;
+
+    if (!Array.isArray(visibilitySettings)) {
+      return res.status(400).json({ success: false, error: 'visibilitySettings debe ser un array' });
+    }
+
+    for (const setting of visibilitySettings) {
+      await categoryService.setCategoryVisibility(
+        req.params.id,
+        setting.userId,
+        setting.isVisible
+      );
+    }
+
+    res.json({ success: true });
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// ═══════════════════════════════════════════════════════════════
+// EXCEL
+// ═══════════════════════════════════════════════════════════════
+
+// GET /api/categories/:id/template - Descargar plantilla
+router.get('/:id/template', requireSuperAdmin, async (req, res) => {
+  try {
+    const category = await categoryService.getCategoryById(req.params.id);
+    if (!category) {
+      return res.status(404).json({ success: false, error: 'Categoría no encontrada' });
+    }
+
+    const buffer = await excelService.generateTemplate(req.params.id);
+    const fileName = `plantilla_${category.slug}_${new Date().toISOString().split('T')[0]}.xlsx`;
+
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+    res.send(buffer);
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// POST /api/categories/:id/import - Importar Excel
+router.post('/:id/import', requireSuperAdmin, upload.single('file'), async (req: any, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ success: false, error: 'No se recibió archivo' });
+    }
+
+    const result = await excelService.processImport(
+      req.params.id,
+      req.file.buffer,
+      req.user.id
+    );
+
+    res.json({ success: true, result });
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// GET /api/categories/:id/import-history
+router.get('/:id/import-history', requireSuperAdmin, async (req, res) => {
+  try {
+    const history = await excelService.getImportHistory(req.params.id);
+    res.json({ success: true, history });
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+export default router;
+```
+
+---
+
+## TAREA 9: INSTALAR DEPENDENCIAS
+
+```bash
+npm install xlsx multer
+npm install -D @types/multer
+```
+
+---
+
+## TAREA 10: REGISTRAR RUTAS
+
+En el archivo principal de rutas:
+
+```typescript
+import categoryRoutes from './routes/categories';
+
+// Después de configurar autenticación
+app.use('/api/categories', categoryRoutes);
+```
+
+---
+
+## TAREA 11: COMPONENTE FRONTEND (CategoryManager.tsx)
+
+Ver archivo completo en: `PROMPT_REPLIT_GESTION_CATEGORIAS_PRODUCTOS.md` - TAREA 7
+
+El componente incluye:
+- Grid de categorías con conteo de productos
+- Botones de descarga de plantilla e importación
+- Modal de creación con campos personalizados
+- Modal de configuración de visibilidad
+- Alertas de resultado de importación
+
+---
+
+## ✅ CHECKLIST DE VERIFICACIÓN POST-DEPLOY
+
+### En la consola de Replit (logs del servidor):
+
+```
+════════════════════════════════════════════════════════════════
+[SEEDS] Ejecutando seeds de producción...
+════════════════════════════════════════════════════════════════
+
+[SEEDS] 1/2 - Verificando superadmin...
+[SEED-USERS] ✓ Superadmin verificado: jmq73@icloud.com
+
+[SEEDS] 2/2 - Verificando productos...
+[SEED-PRODUCTS] Iniciando seed de productos AIRpipe...
+[SEED-PRODUCTS] Creado: AP-T20-580
+[SEED-PRODUCTS] Creado: AP-T25-580
+... (65 productos)
+[SEED-PRODUCTS] ✅ Completado: 65 creados, 0 actualizados, 0 sin cambios
+
+════════════════════════════════════════════════════════════════
+[SEEDS] ✅ Seeds completados exitosamente
+        - Productos: 65 nuevos, 0 actualizados
+════════════════════════════════════════════════════════════════
+```
+
+### Verificar en la app:
+
+1. **Login** → Debe funcionar con `jmq73@icloud.com` / `Admin123!`
+2. **Dashboard** → Debe mostrar estadísticas
+3. **Productos** → Debe mostrar "65 productos"
+4. **Pre-Cotización** → Debe generar lista de materiales
+5. **Admin/Categorías** → Debe mostrar "Tubería AIRpipe" con 65 productos
+
+### Verificar via API:
+
+```bash
+# Verificar productos
+curl https://airpipe.replit.app/api/products | jq '.products | length'
+# Esperado: 65
+
+# Verificar categorías
+curl https://airpipe.replit.app/api/categories | jq '.categories'
+# Esperado: Array con "Tubería AIRpipe"
+
+# Verificar producto específico
+curl "https://airpipe.replit.app/api/products?search=DN50" | jq '.products[0]'
+# Esperado: Detalles de tubería DN50
+```
+
+---
+
+## 📋 CHECKLIST FINAL DE ROBUSTEZ
+
+```
+[ ] Seeds NO tienen código de auto-ejecución (require.main)
+[ ] Seeds se llaman desde un único punto (server startup)
+[ ] Cada seed verifica si los datos ya existen (idempotente)
+[ ] Errores en seeds NO detienen el servidor
+[ ] Logs claros de lo que se crea/actualiza
+[ ] API keys usan fallback (AI_INTEGRATIONS_* || OPENAI_*)
+[ ] Embeddings usan URL directa de OpenAI (NO proxy)
+[ ] Dependencias verificadas (xlsx, multer instalados)
+[ ] Migraciones SQL ejecutadas correctamente
+[ ] Schema de Drizzle actualizado
+[ ] Rutas registradas en el servidor
+[ ] Republicar y verificar logs de producción
+[ ] Login funciona con credenciales de superadmin
+[ ] Catálogo muestra 65 productos
+[ ] Pre-Cotización genera lista de materiales
+```
+
+---
+
+## 📁 RESUMEN DE ARCHIVOS
+
+```
+server/
+├── seeds/
+│   ├── index.ts                    # Orquestador principal
+│   └── seed-products.ts            # 65 productos AIRpipe
+├── services/products/
+│   ├── category-service.ts         # Lógica de categorías
+│   └── excel-service.ts            # Import/Export Excel
+├── routes/
+│   └── categories.ts               # Endpoints API
+└── index.ts                        # Integración de seeds
+
+shared/
+└── schema.ts                       # Tablas de Drizzle
+
+client/src/components/admin/
+└── CategoryManager.tsx             # UI de gestión
+```
+
+---
+
+*Prompt generado basado en errores reales de producción y lecciones aprendidas*
+*AIRpipe B2B Quote System - Fase 5*

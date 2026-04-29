@@ -1,0 +1,519 @@
+# Prompt de Continuacion - Fase 2 (desde donde se quedo)
+
+> Pega este prompt en Replit para retomar la implementacion
+
+---
+
+## Prompt: Completar Fase 2 - Auth Hardening (continuacion)
+
+```
+Actua como un programador experto en seguridad enterprise. Estamos en medio de una mejora de seguridad del sistema B2B Quote. Ya se completaron las Fases 1.1 a 2.1. Necesito que completes lo que falta de la Fase 2 SIN modificar lo que ya se implemento. Verifica primero que los cambios previos estan en su lugar antes de continuar.
+
+=== FASE 2.2 - PREVENCION DE ENUMERACION DE CUENTAS ===
+
+1. En `server/routes.ts` o en los archivos de rutas de auth:
+   - Busca la funcion `authenticateWithPassword` y el endpoint POST `/api/auth/login` (o `/api/auth/password-login`)
+   - Si el usuario NO existe, ejecuta igualmente bcrypt.compare() contra un hash dummy para evitar timing attacks. Ejemplo:
+     const DUMMY_HASH = '$2b$10$abcdefghijklmnopqrstuuABCDEFGHIJKLMNOPQRSTUVWXYZ012';
+     if (!user) {
+       await bcrypt.compare(password, DUMMY_HASH); // timing attack prevention
+       return res.status(401).json({ error: "Credenciales invalidas" });
+     }
+   - Asegurate de que el mensaje de error sea IDENTICO tanto si el email no existe como si la contrasena es incorrecta: "Credenciales invalidas"
+   - NUNCA retornes "Usuario no encontrado" o "Email no registrado"
+
+2. En el endpoint POST `/api/auth/forgot-password`:
+   - Verifica que SIEMPRE retorne 200 OK con el mensaje generico: "Si el email existe en nuestro sistema, recibiras instrucciones para restablecer tu contrasena"
+   - Agrega un delay aleatorio de 200-500ms antes de responder para que el tiempo de respuesta no revele si el email existe:
+     await new Promise(resolve => setTimeout(resolve, 200 + Math.random() * 300));
+   - Si ya esta implementado asi, no lo cambies
+
+3. En el endpoint POST `/api/auth/register`:
+   - Si el email ya existe, NO retornes "Este email ya esta registrado"
+   - Retorna un error generico: "No se pudo completar el registro. Verifica los datos e intenta de nuevo."
+   - Opcionalmente envia un email al usuario existente notificandole que alguien intento registrarse con su email
+
+4. Busca en TODO el codigo del servidor (grep -r) cualquier mensaje que diga "no encontrado", "no existe", "ya registrado", "ya existe" en contexto de autenticacion y reemplazalo con mensajes genericos.
+
+=== FASE 2.3 - VALIDACION SEGURA DE FILE UPLOADS ===
+
+1. Crea `server/utils/file-validator.ts`:
+
+import { v4 as uuidv4 } from 'uuid';
+import path from 'path';
+
+const MAGIC_BYTES: Record<string, Buffer[]> = {
+  'image/jpeg': [Buffer.from([0xFF, 0xD8, 0xFF])],
+  'image/png': [Buffer.from([0x89, 0x50, 0x4E, 0x47])],
+  'image/gif': [Buffer.from([0x47, 0x49, 0x46, 0x38])],
+  'image/webp': [Buffer.from([0x52, 0x49, 0x46, 0x46])],
+};
+
+export function validateMagicBytes(buffer: Buffer, mimeType: string): boolean {
+  const signatures = MAGIC_BYTES[mimeType];
+  if (!signatures) return false;
+  return signatures.some(sig => buffer.subarray(0, sig.length).equals(sig));
+}
+
+export function sanitizeFilename(name: string): string {
+  return name
+    .replace(/[^a-zA-Z0-9._-]/g, '_')
+    .replace(/\.{2,}/g, '.')
+    .replace(/^\.+/, '')
+    .substring(0, 100);
+}
+
+export function generateSafeFilename(extension: string): string {
+  const safeExt = extension.replace(/[^a-zA-Z0-9]/g, '').substring(0, 10);
+  return `${uuidv4()}.${safeExt}`;
+}
+
+export function validateFileSize(size: number, maxMB: number): boolean {
+  return size <= maxMB * 1024 * 1024;
+}
+
+2. En `server/routes.ts` (endpoint de upload de logo, busca donde se usa multer para logos):
+   - Despues de que multer reciba el archivo, lee los primeros bytes con fs.readFileSync y valida con validateMagicBytes()
+   - Si falla la validacion, elimina el archivo temporal con fs.unlinkSync y retorna 400: "Tipo de archivo invalido"
+   - Usa generateSafeFilename() para el nombre del archivo
+   - Limita a 2MB para logos
+
+3. En `server/routes/campaigns.ts`:
+   - Aplica la misma validacion de magic bytes despues de que multer reciba la imagen
+   - Usa generateSafeFilename() para nombres
+   - Limita a 5MB
+
+4. Agrega a `.gitignore` si no estan ya:
+   uploads/
+   public/campaigns/
+   backups/
+
+IMPORTANTE: No modifiques nada de lo que ya se implemento en fases anteriores (CSRF, CSP, rate limiting, encryption, session management). Solo agrega lo nuevo. Verifica que la app compile y que login funcione al terminar.
+```
+
+---
+
+## Prompt: Fase 3.1 - Error Boundaries y Retry Logic Frontend
+
+```
+Actua como un experto en React enterprise. Necesito hacer el frontend resiliente. NO modifiques nada del backend, solo archivos en client/src/. Verifica que los cambios de fases anteriores siguen funcionando.
+
+1. Crea `client/src/components/ErrorBoundary.tsx`:
+   - Class component que capture errores de renderizado con componentDidCatch
+   - State: { hasError: boolean, error: Error | null, errorInfo: string }
+   - UI de fallback en espanol:
+     * Icono de alerta (usa lucide-react: AlertTriangle)
+     * Titulo: "Algo salio mal"
+     * Mensaje: "Ha ocurrido un error inesperado. Puedes intentar recargar la pagina."
+     * Boton "Reintentar" que haga this.setState({ hasError: false }) y window.location.reload()
+     * Boton secundario "Copiar detalles del error" que copie error.message + errorInfo al clipboard
+   - Acepta prop `fallback?: ReactNode` para UI personalizada
+   - Acepta prop `onError?: (error: Error, info: string) => void` callback
+
+2. En `client/src/App.tsx`:
+   - Importa ErrorBoundary
+   - Envuelve el contenido DENTRO de QueryClientProvider y AuthProvider con un ErrorBoundary global
+   - Envuelve cada componente de pagina individual en las rutas con ErrorBoundary para aislar fallos
+
+3. En `client/src/lib/queryClient.ts`:
+   - Cambia las queries a:
+     retry: 2 (no 3, para ser mas agil)
+     retryDelay: (attempt) => Math.min(1000 * 2 ** attempt, 15000)
+     staleTime: 5 * 60 * 1000 (5 minutos en vez de Infinity)
+     refetchOnWindowFocus: true
+   - Mutations mantener retry: false (no reintentar escrituras)
+   - Agrega onError global al queryClient:
+     Si status 401 -> window.location.href = '/login'
+     Si status 429 -> toast warning "Demasiadas solicitudes"
+     Si status >= 500 -> toast error "Error del servidor"
+
+4. Asegurate de que el ErrorBoundary no interfiera con el CSRF token fetch ni con el auth flow.
+
+Verifica que la app compile sin errores y que la navegacion funcione correctamente.
+```
+
+---
+
+## Prompt: Fase 3.2 - Refactorizacion de routes.ts
+
+```
+Actua como un arquitecto de software enterprise. El archivo server/routes.ts tiene demasiadas lineas y necesita modularizarse. Esta es una refactorizacion ESTRUCTURAL, NO funcional. Ninguna URL ni comportamiento debe cambiar.
+
+PASO 1 - Preparacion:
+1. Crea `server/utils/sanitize.ts`:
+   - Mueve ahi las funciones sanitizeInput() y pickAllowedFields() desde routes.ts
+   - Exportalas
+
+2. Crea `server/utils/allowed-fields.ts`:
+   - Mueve ahi todas las constantes ALLOWED_*_FIELDS desde routes.ts
+   - Exportalas
+
+PASO 2 - Division de rutas:
+Divide server/routes.ts en estos archivos (cada uno exporta un Router de Express):
+
+a) `server/routes/auth.ts`:
+   - POST /api/auth/login, /api/auth/password-login
+   - POST /api/auth/register, /api/auth/request-access
+   - POST /api/auth/logout
+   - POST /api/auth/forgot-password, /api/auth/reset-password
+   - POST /api/auth/verify-otp, /api/auth/resend-otp
+   - POST /api/auth/verify-2fa, /api/auth/setup-2fa, /api/auth/verify-setup-2fa
+   - GET /api/auth/me
+
+b) `server/routes/distributors.ts`:
+   - GET/PATCH /api/distributors/:id
+   - POST /api/distributors/:id/logo
+   - GET/PATCH /api/admin/distributors (admin routes)
+
+c) `server/routes/customers.ts`:
+   - GET/POST /api/customers
+   - GET/PATCH/DELETE /api/customers/:id
+
+d) `server/routes/products.ts`:
+   - GET/POST /api/products
+   - GET/PATCH/DELETE /api/products/:id
+   - Rutas de categorias, importacion Excel, historial de precios
+
+e) `server/routes/quotes.ts`:
+   - GET/POST /api/quotes
+   - GET/PATCH/DELETE /api/quotes/:id
+   - Items de cotizacion
+   - PDF generation/download/share
+
+f) `server/routes/orders.ts`:
+   - GET/POST /api/purchase-orders
+   - GET/PATCH /api/purchase-orders/:id
+
+g) `server/routes/projects.ts`:
+   - GET/POST /api/projects
+   - GET/PATCH /api/projects/:id
+   - Project updates
+
+h) `server/routes/admin.ts`:
+   - Backups, analytics, user management, audit logs
+   - Solo accesible por admin/superadmin
+
+i) `server/routes/health.ts`:
+   - GET /api/health
+
+PASO 3 - Router principal:
+3. Reescribe `server/routes.ts` para que SOLO importe y monte los routers:
+   import { Router } from 'express';
+   import authRouter from './routes/auth';
+   import distributorsRouter from './routes/distributors';
+   // ... etc
+
+   export function registerRoutes(app) {
+     app.use(authRouter);
+     app.use(distributorsRouter);
+     // ... etc
+   }
+
+   El archivo principal no debe exceder 40 lineas.
+
+CRITICO:
+- NO cambies NINGUNA URL
+- NO cambies NINGUNA logica de negocio
+- Cada router debe importar sus propios middlewares (authMiddleware, rate limiters)
+- Si ya existe server/routes/campaigns.ts, dejalo como esta
+- Verifica que compile sin errores
+- Verifica que login, cotizaciones y descarga de PDF funcionen
+```
+
+---
+
+## Prompt: Fase 3.3 - Transacciones de Base de Datos
+
+```
+Actua como un experto en bases de datos enterprise con Drizzle ORM y PostgreSQL. Necesito agregar transacciones a operaciones criticas. NO modifiques la logica de negocio, solo envuelve operaciones multi-paso en transacciones.
+
+1. Crea `server/utils/transaction.ts`:
+   import { db } from '../db';
+   import logger from './logger'; // o usa console si logger no existe aun
+
+   export async function withTransaction<T>(
+     name: string,
+     callback: (tx: typeof db) => Promise<T>
+   ): Promise<T> {
+     try {
+       const result = await db.transaction(async (tx) => {
+         return await callback(tx);
+       });
+       return result;
+     } catch (error) {
+       console.error(`[TRANSACTION FAILED] ${name}:`, error);
+       throw error;
+     }
+   }
+
+2. Envuelve estas operaciones en transacciones (busca los endpoints correspondientes):
+
+   a) Creacion de cotizacion con items:
+      - La insercion del quote Y todos sus quoteItems debe estar dentro de withTransaction()
+      - Si falla la insercion de cualquier item, se revierte todo incluyendo el quote
+
+   b) Creacion de orden de compra con items:
+      - Mismo patron: purchaseOrder + purchaseOrderItems en una transaccion
+
+   c) Enable/Disable 2FA:
+      - La actualizacion de twoFactorSecret, twoFactorEnabled y twoFactorBackupCodes debe ser atomica
+
+   d) Regeneracion de backup codes:
+      - Debe ser atomica
+
+3. En caso de error de transaccion, retorna HTTP 500 con:
+   { error: "Error al procesar la operacion. Ningun cambio fue aplicado.", code: "TRANSACTION_FAILED" }
+
+4. Para usar la transaccion, el patron es:
+   const result = await withTransaction('create-quote', async (tx) => {
+     const [quote] = await tx.insert(quotes).values({...}).returning();
+     const items = await tx.insert(quoteItems).values(itemsData).returning();
+     return { quote, items };
+   });
+
+IMPORTANTE: No cambies los valores que se insertan ni las respuestas exitosas. Solo agrega atomicidad. Verifica que crear cotizaciones y ordenes siga funcionando.
+```
+
+---
+
+## Prompt: Fase 4 - Observabilidad (Logging + Health Checks)
+
+```
+Actua como un experto en observabilidad enterprise. Implementa logging estructurado y health checks robustos en una sola sesion.
+
+=== PARTE A: LOGGING ESTRUCTURADO ===
+
+1. Instala: npm install pino pino-pretty
+
+2. Crea `server/utils/logger.ts`:
+   import pino from 'pino';
+
+   const logger = pino({
+     level: process.env.LOG_LEVEL || 'info',
+     transport: process.env.NODE_ENV !== 'production'
+       ? { target: 'pino-pretty', options: { colorize: true, translateTime: 'SYS:standard' } }
+       : undefined,
+     base: { service: 'b2b-quote-system', env: process.env.NODE_ENV },
+     redact: {
+       paths: ['password', 'passwordHash', 'token', 'otp', 'code', 'secret', 'twoFactorSecret', 'resetToken', 'authorization'],
+       censor: '[REDACTED]'
+     }
+   });
+
+   export default logger;
+   export const authLogger = logger.child({ module: 'auth' });
+   export const dbLogger = logger.child({ module: 'database' });
+   export const apiLogger = logger.child({ module: 'api' });
+
+3. En `server/index.ts` agrega middleware de request logging:
+   - Genera requestId (uuid) por request
+   - Agrega header X-Request-ID a la respuesta
+   - Logea: method, url, statusCode, responseTime (ms), requestId
+   - NO logees el body de la request ni headers de autorizacion
+
+4. Reemplaza los console.log/error/warn MAS IMPORTANTES del servidor con el logger:
+   - server/index.ts
+   - server/middleware/auth.ts
+   - server/utils/error-handler.ts
+   - server/services/otp.ts (ya deberian estar ofuscados de Fase 1.4)
+   - NO necesitas reemplazar TODOS los console.log de golpe, solo los archivos criticos
+
+=== PARTE B: HEALTH CHECKS ===
+
+5. Modifica o crea el endpoint GET `/api/health`:
+   - Verifica conexion a PostgreSQL: SELECT 1
+   - Mide responseTime de la query
+   - Verifica memoria del proceso: process.memoryUsage()
+   - Retorna:
+     {
+       status: "healthy" | "degraded" | "unhealthy",
+       timestamp: ISO string,
+       uptime: process.uptime(),
+       version: pkg.version,
+       checks: {
+         database: { status: "ok" | "error", responseTimeMs: number },
+         memory: { status: "ok" | "warning", heapUsedMB: number, heapTotalMB: number, rss: number }
+       }
+     }
+   - Status "healthy" si todo ok, "degraded" si memoria > 80% heap, "unhealthy" si DB falla
+
+6. Agrega GET `/api/health/live`:
+   - Sin autenticacion
+   - Retorna 200: { status: "alive", timestamp: new Date().toISOString() }
+
+7. Agrega GET `/api/health/ready`:
+   - Sin autenticacion
+   - Verifica DB conectada + variables de entorno criticas presentes
+   - 200 si listo, 503 si no
+
+Los endpoints de health NO requieren autenticacion. Verifica que todo compile.
+```
+
+---
+
+## Prompt: Fase 5 - Validacion Zod Completa
+
+```
+Actua como un experto en validacion de datos enterprise. Implementa validacion Zod robusta para todas las entradas de la API.
+
+1. Crea `server/middleware/validate.ts`:
+   import { Request, Response, NextFunction } from 'express';
+   import { ZodSchema, ZodError } from 'zod';
+
+   export function validate(schema: ZodSchema) {
+     return (req: Request, res: Response, next: NextFunction) => {
+       try {
+         req.body = schema.parse(req.body);
+         next();
+       } catch (error) {
+         if (error instanceof ZodError) {
+           const messages = error.errors.map(e => `${e.path.join('.')}: ${e.message}`);
+           return res.status(400).json({
+             error: 'Datos de entrada invalidos',
+             details: messages
+           });
+         }
+         next(error);
+       }
+     };
+   }
+
+2. Crea `server/validators/auth.ts`:
+   - loginSchema: { email: z.string().email().max(255).trim().toLowerCase(), password: z.string().min(1).max(128) }
+   - registerSchema: {
+       email: z.string().email().max(255).trim().toLowerCase(),
+       password: z.string().min(8).max(128).regex(/[A-Z]/, 'Debe contener al menos una mayuscula').regex(/[0-9]/, 'Debe contener al menos un numero'),
+       name: z.string().min(2).max(100).trim(),
+       phone: z.string().max(20).optional()
+     }
+   - forgotPasswordSchema: { email: z.string().email().max(255).trim().toLowerCase() }
+   - resetPasswordSchema: { token: z.string().min(1), newPassword: z.string().min(8).max(128) }
+
+3. Crea `server/validators/customers.ts`:
+   - createCustomerSchema: {
+       name: z.string().min(1).max(200).trim(),
+       email: z.string().email().max(255).trim().toLowerCase().optional(),
+       phone: z.string().max(20).trim().optional(),
+       rfc: z.string().min(12).max(13).regex(/^[A-Z&Ñ]{3,4}[0-9]{6}[A-Z0-9]{3}$/).optional(),
+       company: z.string().max(200).trim().optional(),
+       address: z.string().max(500).trim().optional()
+     }
+   - updateCustomerSchema: createCustomerSchema.partial()
+
+4. Crea `server/validators/quotes.ts`:
+   - createQuoteItemSchema: { productId: z.number().int().positive(), quantity: z.number().positive().max(999999), notes: z.string().max(1000).optional() }
+   - createQuoteSchema: { customerId: z.number().int().positive(), items: z.array(createQuoteItemSchema).min(1).max(100), notes: z.string().max(2000).optional() }
+
+5. Crea `server/validators/products.ts`:
+   - createProductSchema: { sku: z.string().max(50).trim(), name: z.string().min(1).max(200).trim(), description: z.string().max(2000).optional(), listPriceUsd: z.number().positive().multipleOf(0.01).optional() }
+   - updateProductSchema: createProductSchema.partial()
+
+6. Aplica el middleware validate() a las rutas POST y PATCH de auth, customers, quotes y products.
+   Ejemplo: app.post('/api/customers', authMiddleware, validate(createCustomerSchema), async (req, res) => { ... })
+
+IMPORTANTE: Si algun campo actual acepta valores que el nuevo schema rechazaria, ajusta el schema para ser compatible. No rompas la creacion de cotizaciones ni de clientes existentes. Verifica que compile.
+```
+
+---
+
+## Prompt: Fase 6 - Deployment Production-Ready
+
+```
+Actua como un experto en deployment enterprise. Prepara la app para produccion robusta.
+
+1. En `ecosystem.config.js`:
+   module.exports = {
+     apps: [{
+       name: 'b2b-quote-system',
+       script: './dist/index.js',
+       instances: process.env.PM2_INSTANCES || 'max',
+       exec_mode: 'cluster',
+       max_memory_restart: '512M',
+       restart_delay: 5000,
+       max_restarts: 10,
+       min_uptime: '10s',
+       kill_timeout: 5000,
+       listen_timeout: 10000,
+       autorestart: true,
+       watch: false,
+       env_production: {
+         NODE_ENV: 'production',
+         PORT: 5000
+       }
+     }]
+   };
+
+2. En `server/index.ts`, agrega graceful shutdown:
+   - Escucha SIGTERM y SIGINT
+   - Al recibir la señal:
+     a) Log "Recibida señal de apagado, cerrando gracefully..."
+     b) Deja de aceptar nuevas conexiones (server.close())
+     c) Espera a que conexiones activas terminen (max 10 segundos)
+     d) Cierra pool de base de datos
+     e) Limpia intervals/timeouts (session cleanup, etc.)
+     f) Log "Servidor cerrado correctamente"
+     g) process.exit(0)
+
+3. Mejora `server/utils/env-validator.ts`:
+   - Valida al iniciar la app:
+     REQUERIDAS: DATABASE_URL (debe empezar con postgresql://), SESSION_SECRET (min 32 chars)
+     OPCIONALES: PORT, NODE_ENV, RESEND_API_KEY, OPENAI_API_KEY, ENCRYPTION_KEY, CSRF_SECRET
+   - Si falta alguna requerida: console.error("FATAL: Falta variable X") y process.exit(1)
+   - Ejecuta la validacion ANTES de cualquier otra inicializacion
+
+4. NO implementes API versioning todavia (demasiado riesgo de romper cosas). Solo agrega un header informativo:
+   app.use((req, res, next) => { res.setHeader('X-API-Version', '1.0'); next(); });
+
+Verifica que la app arranque correctamente con los cambios.
+```
+
+---
+
+## Prompt: Fase 7 - Tests Basicos
+
+```
+Actua como un experto en testing enterprise. Implementa tests basicos pero criticos.
+
+1. Instala: npm install -D vitest supertest @types/supertest
+
+2. Crea `vitest.config.ts`:
+   import { defineConfig } from 'vitest/config';
+   export default defineConfig({
+     test: {
+       environment: 'node',
+       testTimeout: 15000,
+       include: ['server/__tests__/**/*.test.ts'],
+       setupFiles: ['server/__tests__/setup.ts']
+     }
+   });
+
+3. Crea `server/__tests__/setup.ts`:
+   - Configura variables de entorno de test
+   - Si existe TEST_DATABASE_URL, usala. Si no, salta tests que requieran DB.
+
+4. Crea `server/__tests__/validation.test.ts`:
+   - Importa los schemas de validators/
+   - Test: Email invalido rechazado
+   - Test: Password corto rechazado
+   - Test: Password sin mayuscula rechazado
+   - Test: Nombre vacio rechazado
+   - Test: SKU demasiado largo rechazado
+   - Test: Quantity negativa rechazada
+   - Test: Datos validos aceptados correctamente
+
+5. Crea `server/__tests__/utils.test.ts`:
+   - Test: sanitizeFilename elimina caracteres peligrosos
+   - Test: sanitizeFilename previene path traversal
+   - Test: validateMagicBytes acepta JPEG valido
+   - Test: validateMagicBytes rechaza archivo con extension falsa
+   - Test: encrypt/decrypt ciclo completo funciona
+   - Test: generateSafeFilename genera nombres unicos
+
+6. En package.json agrega:
+   "test": "vitest run",
+   "test:watch": "vitest"
+
+7. Ejecuta los tests y asegurate de que pasen: npm test
+
+IMPORTANTE: Estos son tests unitarios puros que NO requieren base de datos ni servidor corriendo. Solo testean funciones de utilidad y schemas de validacion.
+```

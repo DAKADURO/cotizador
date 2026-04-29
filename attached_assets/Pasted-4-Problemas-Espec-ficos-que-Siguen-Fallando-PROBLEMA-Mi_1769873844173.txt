@@ -1,0 +1,258 @@
+4 Problemas Específicos que Siguen Fallando
+
+## ❌ PROBLEMA: Mis pruebas automatizadas muestran que estos endpoints NO están protegidos
+
+Ejecuté este código JavaScript en el navegador y obtuve estos resultados:
+
+```javascript
+// Resultado de mi prueba:
+fetch('/api/users').then(r => console.log('users:', r.status))        // → 200 ❌ (debería ser 401)
+fetch('/api/orders').then(r => console.log('orders:', r.status))      // → 200 ❌ (debería ser 401)
+fetch('/api/distributors').then(r => console.log('dist:', r.status))  // → 200 ❌ (debería ser 401)
+
+// Estos SÍ funcionan bien:
+fetch('/api/products').then(r => console.log('products:', r.status))  // → 401 ✅
+fetch('/api/quotes').then(r => console.log('quotes:', r.status))      // → 401 ✅
+fetch('/api/customers').then(r => console.log('customers:', r.status))// → 401 ✅
+```
+
+---
+
+## 🔍 DIAGNÓSTICO PROBABLE
+
+El problema es que `/api/users`, `/api/orders`, y `/api/distributors` NO existen como rutas de API, entonces Express devuelve el HTML del SPA (index.html) con status 200.
+
+**Solución:** Estas rutas deben existir y tener el middleware `requireAuth`.
+
+---
+
+## ✅ FIX 1: Verificar que las rutas existen
+
+### Busca en tu código si existen estos archivos:
+- `server/routes/users.ts` o `routes/users.ts`
+- `server/routes/orders.ts` o `routes/orders.ts`
+- `server/routes/distributors.ts` o `routes/distributors.ts`
+
+### Si NO existen, créalos:
+
+**Archivo: `server/routes/users.ts`**
+```typescript
+import { Router } from 'express';
+import { requireAuth, requireRole } from '../middleware/auth';
+import { db } from '../db';
+
+const router = Router();
+
+// GET /api/users - Solo admin y superadmin
+router.get('/api/users', requireAuth, requireRole(['admin', 'superadmin']), async (req, res) => {
+  try {
+    const users = await db.user.findMany({
+      select: {
+        id: true,
+        email: true,
+        companyName: true,
+        role: true,
+        isActive: true,
+        createdAt: true
+      }
+    });
+    res.json(users);
+  } catch (error) {
+    res.status(500).json({ error: 'Error al obtener usuarios' });
+  }
+});
+
+export default router;
+```
+
+**Archivo: `server/routes/orders.ts`**
+```typescript
+import { Router } from 'express';
+import { requireAuth } from '../middleware/auth';
+import { db } from '../db';
+
+const router = Router();
+
+// GET /api/orders - Requiere autenticación
+router.get('/api/orders', requireAuth, async (req, res) => {
+  try {
+    const orders = await db.purchaseOrder.findMany({
+      where: req.user.role === 'distributor' ? { createdBy: req.user.userId } : {},
+      include: { items: true }
+    });
+    res.json(orders);
+  } catch (error) {
+    res.status(500).json({ error: 'Error al obtener órdenes' });
+  }
+});
+
+export default router;
+```
+
+**Archivo: `server/routes/distributors.ts`**
+```typescript
+import { Router } from 'express';
+import { requireAuth, requireRole } from '../middleware/auth';
+import { db } from '../db';
+
+const router = Router();
+
+// GET /api/distributors - Solo admin y superadmin
+router.get('/api/distributors', requireAuth, requireRole(['admin', 'superadmin']), async (req, res) => {
+  try {
+    const distributors = await db.user.findMany({
+      where: { role: { in: ['distributor', 'distributor_vip'] } },
+      select: {
+        id: true,
+        email: true,
+        companyName: true,
+        role: true,
+        isActive: true
+      }
+    });
+    res.json(distributors);
+  } catch (error) {
+    res.status(500).json({ error: 'Error al obtener distribuidores' });
+  }
+});
+
+export default router;
+```
+
+---
+
+## ✅ FIX 2: Registrar las rutas en el servidor
+
+### En `server/index.ts` o `server/app.ts`, agregar:
+
+```typescript
+import usersRouter from './routes/users';
+import ordersRouter from './routes/orders';
+import distributorsRouter from './routes/distributors';
+
+// IMPORTANTE: Registrar ANTES del middleware del SPA
+app.use(usersRouter);
+app.use(ordersRouter);
+app.use(distributorsRouter);
+
+// El catch-all del SPA debe ir AL FINAL
+app.get('*', (req, res) => {
+  res.sendFile(path.join(__dirname, '../client/dist/index.html'));
+});
+```
+
+---
+
+## ✅ FIX 3: Rate Limiting en /api/send-code
+
+### Mi prueba muestra que NO hay rate limiting:
+```javascript
+// Envié 8 requests consecutivos, TODOS retornaron 200
+// Debería bloquear después de 5 con status 429
+```
+
+### Verificar en `server/routes/auth.ts`:
+
+```typescript
+import rateLimit from 'express-rate-limit';
+
+const authRateLimiter = rateLimit({
+  windowMs: 60 * 1000, // 1 minuto
+  max: 5, // máximo 5 intentos
+  message: { error: 'Demasiados intentos. Espera 1 minuto.', code: 'RATE_LIMIT' },
+  standardHeaders: true,
+  legacyHeaders: false
+});
+
+// APLICAR el limiter a la ruta:
+router.post('/api/send-code', authRateLimiter, async (req, res) => {
+  // ... código existente
+});
+```
+
+### ⚠️ IMPORTANTE: Verificar que `express-rate-limit` está instalado:
+```bash
+npm list express-rate-limit
+```
+
+Si no aparece, instalar:
+```bash
+npm install express-rate-limit
+```
+
+---
+
+## ✅ FIX 4: Verificar middleware requireAuth
+
+### El middleware debe retornar 401, no dejar pasar:
+
+```typescript
+// server/middleware/auth.ts
+export function requireAuth(req, res, next) {
+  const authHeader = req.headers.authorization;
+
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return res.status(401).json({ error: 'No autorizado', code: 'UNAUTHORIZED' });
+  }
+
+  const token = authHeader.split(' ')[1];
+
+  try {
+    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    req.user = decoded;
+    next();
+  } catch (error) {
+    return res.status(401).json({ error: 'Token inválido', code: 'INVALID_TOKEN' });
+  }
+}
+```
+
+---
+
+## 🧪 PRUEBA DESPUÉS DE LOS CAMBIOS
+
+Después de hacer los cambios, reinicia el servidor y ejecuta en la consola del navegador:
+
+```javascript
+// Todos estos deben retornar 401:
+fetch('/api/users').then(r => console.log('users:', r.status));
+fetch('/api/orders').then(r => console.log('orders:', r.status));
+fetch('/api/distributors').then(r => console.log('distributors:', r.status));
+
+// Rate limit - después del 5to request debe dar 429:
+for(let i=0; i<8; i++) {
+  fetch('/api/send-code', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({email: `test${i}@test.com`})
+  }).then(r => console.log(`Request ${i+1}:`, r.status));
+}
+```
+
+### Resultados esperados:
+```
+users: 401
+orders: 401
+distributors: 401
+Request 1: 200
+Request 2: 200
+Request 3: 200
+Request 4: 200
+Request 5: 200
+Request 6: 429  ← Bloqueado
+Request 7: 429
+Request 8: 429
+```
+
+---
+
+## 📋 CHECKLIST FINAL
+
+- [ ] Archivo `routes/users.ts` existe y tiene `requireAuth`
+- [ ] Archivo `routes/orders.ts` existe y tiene `requireAuth`
+- [ ] Archivo `routes/distributors.ts` existe y tiene `requireAuth`
+- [ ] Las 3 rutas están importadas en `index.ts`
+- [ ] Las rutas API van ANTES del catch-all del SPA
+- [ ] `express-rate-limit` está instalado
+- [ ] `authRateLimiter` está aplicado a `/api/send-code`
+- [ ] Servidor reiniciado después de los cambios

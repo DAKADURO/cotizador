@@ -1,0 +1,781 @@
+# PROMPT PARA REPLIT: Sistema de Campañas de Email (Boletines) - VERSIÓN ROBUSTA
+
+## CONTEXTO
+Sistema AIRpipe B2B. Agregar módulo para enviar correos masivos de promociones, cambios y comunicados a Distribuidores y Clientes usando Resend (ya configurado en la app).
+
+---
+
+## ESPECIFICACIONES
+
+### Ubicación y Acceso
+- **Menú**: Administración → "Campañas" (nuevo item)
+- **Icono**: Mail o Megaphone (lucide-react)
+- **Permisos**: Solo `superadmin` y `admin`
+- **Permiso nuevo**: `campaigns.send` - agregar a PERMISSIONS en schema.ts para superadmin y admin
+
+---
+
+## MODELO DE DATOS (agregar a schema.ts)
+
+```typescript
+// Tabla de campañas
+export const emailCampaigns = pgTable("email_campaigns", {
+  id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
+  title: varchar("title", { length: 200 }).notNull(),
+  subject: varchar("subject", { length: 200 }).notNull(),
+  content: jsonb("content").notNull(), // Bloques del editor
+  htmlContent: text("html_content"), // HTML generado
+  recipientType: varchar("recipient_type", { length: 20 }).notNull(), // 'distributors' | 'customers' | 'custom'
+  recipientIds: jsonb("recipient_ids").default([]), // IDs específicos si es custom
+  totalRecipients: integer("total_recipients").default(0),
+  sentCount: integer("sent_count").default(0),
+  openedCount: integer("opened_count").default(0),
+  clickedCount: integer("clicked_count").default(0),
+  failedCount: integer("failed_count").default(0),
+  status: varchar("status", { length: 20 }).default("draft"), // draft, sending, sent, failed, cancelled
+  errorLog: text("error_log"), // Para debugging
+  sentAt: timestamp("sent_at"),
+  sentBy: uuid("sent_by").references(() => distributors.id),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+});
+
+// Tabla de tracking por destinatario
+export const emailCampaignRecipients = pgTable("email_campaign_recipients", {
+  id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
+  campaignId: uuid("campaign_id").references(() => emailCampaigns.id, { onDelete: "cascade" }),
+  recipientId: uuid("recipient_id"), // ID del distribuidor o cliente
+  email: varchar("email", { length: 255 }).notNull(),
+  name: varchar("name", { length: 200 }),
+  recipientType: varchar("recipient_type", { length: 20 }), // 'distributor' | 'customer'
+  status: varchar("status", { length: 20 }).default("pending"), // pending, sent, failed, bounced
+  resendId: varchar("resend_id", { length: 100 }), // ID de Resend para tracking
+  sentAt: timestamp("sent_at"),
+  errorMessage: text("error_message"),
+  retryCount: integer("retry_count").default(0),
+});
+
+// Tabla para imágenes subidas
+export const campaignImages = pgTable("campaign_images", {
+  id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
+  campaignId: uuid("campaign_id").references(() => emailCampaigns.id, { onDelete: "cascade" }),
+  filename: varchar("filename", { length: 255 }),
+  originalName: varchar("original_name", { length: 255 }),
+  url: text("url").notNull(),
+  size: integer("size"),
+  mimeType: varchar("mime_type", { length: 50 }),
+  uploadedBy: uuid("uploaded_by").references(() => distributors.id),
+  uploadedAt: timestamp("uploaded_at").defaultNow(),
+});
+```
+
+---
+
+## VALIDACIONES CRÍTICAS (FAIL-SAFE)
+
+### 1. Validación de Entrada
+
+```typescript
+// server/validators/campaign.ts
+import { z } from 'zod';
+
+export const createCampaignSchema = z.object({
+  title: z.string()
+    .min(3, 'El título debe tener al menos 3 caracteres')
+    .max(200, 'El título no puede exceder 200 caracteres')
+    .trim(),
+  subject: z.string()
+    .min(3, 'El asunto debe tener al menos 3 caracteres')
+    .max(200, 'El asunto no puede exceder 200 caracteres')
+    .trim(),
+  recipientType: z.enum(['distributors', 'customers', 'custom'], {
+    errorMap: () => ({ message: 'Tipo de destinatario inválido' })
+  }),
+  recipientIds: z.array(z.string().uuid()).optional(),
+});
+
+export const contentBlockSchema = z.object({
+  id: z.string(),
+  type: z.enum(['header', 'text', 'image', 'button', 'video', 'divider', 'spacer', 'footer']),
+  data: z.record(z.any()),
+  order: z.number().int().min(0),
+});
+
+export const updateContentSchema = z.object({
+  blocks: z.array(contentBlockSchema).max(50, 'Máximo 50 bloques por campaña'),
+});
+
+// Validación de imagen
+export const imageUploadSchema = z.object({
+  file: z.any().refine((file) => {
+    if (!file) return false;
+    const allowedTypes = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
+    return allowedTypes.includes(file.mimetype);
+  }, 'Solo se permiten imágenes JPG, PNG, GIF o WebP'),
+  size: z.number().max(5 * 1024 * 1024, 'La imagen no puede exceder 5MB'),
+});
+```
+
+### 2. Rate Limiting
+
+```typescript
+// server/middleware/campaign-rate-limit.ts
+import rateLimit from 'express-rate-limit';
+
+// Límite para envío de campañas: 3 por hora por usuario
+export const sendCampaignLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000, // 1 hora
+  max: 3,
+  message: {
+    error: 'Has excedido el límite de envíos. Máximo 3 campañas por hora.',
+    retryAfter: 'Intenta de nuevo en 1 hora'
+  },
+  keyGenerator: (req) => req.user?.id || req.ip,
+  standardHeaders: true,
+});
+
+// Límite para subir imágenes: 20 por hora
+export const uploadImageLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  max: 20,
+  message: { error: 'Límite de subida de imágenes alcanzado (20/hora)' },
+  keyGenerator: (req) => req.user?.id || req.ip,
+});
+
+// Límite diario de emails (Resend free tier)
+const DAILY_EMAIL_LIMIT = 100;
+
+export async function checkDailyEmailLimit(recipientCount: number): Promise<{
+  allowed: boolean;
+  remaining: number;
+  message?: string;
+}> {
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+
+  const sentToday = await db
+    .select({ count: sql`count(*)` })
+    .from(emailCampaignRecipients)
+    .where(
+      and(
+        gte(emailCampaignRecipients.sentAt, today),
+        eq(emailCampaignRecipients.status, 'sent')
+      )
+    );
+
+  const currentCount = Number(sentToday[0]?.count || 0);
+  const remaining = DAILY_EMAIL_LIMIT - currentCount;
+
+  if (recipientCount > remaining) {
+    return {
+      allowed: false,
+      remaining,
+      message: `Límite diario: ${remaining} emails restantes de ${DAILY_EMAIL_LIMIT}. Esta campaña tiene ${recipientCount} destinatarios.`
+    };
+  }
+
+  return { allowed: true, remaining };
+}
+```
+
+### 3. Prevención de Envío Duplicado
+
+```typescript
+// server/services/campaign-sender.ts
+
+export async function sendCampaign(campaignId: string, userId: string) {
+  // 1. BLOQUEO OPTIMISTA - Verificar estado antes de enviar
+  const campaign = await db.query.emailCampaigns.findFirst({
+    where: eq(emailCampaigns.id, campaignId)
+  });
+
+  if (!campaign) {
+    throw new Error('Campaña no encontrada');
+  }
+
+  // Prevenir doble envío
+  if (campaign.status === 'sending') {
+    throw new Error('Esta campaña ya se está enviando');
+  }
+
+  if (campaign.status === 'sent') {
+    throw new Error('Esta campaña ya fue enviada anteriormente');
+  }
+
+  if (campaign.status !== 'draft') {
+    throw new Error(`No se puede enviar una campaña en estado: ${campaign.status}`);
+  }
+
+  // 2. MARCAR COMO ENVIANDO (transacción atómica)
+  const [updated] = await db
+    .update(emailCampaigns)
+    .set({
+      status: 'sending',
+      sentBy: userId,
+      updatedAt: new Date()
+    })
+    .where(
+      and(
+        eq(emailCampaigns.id, campaignId),
+        eq(emailCampaigns.status, 'draft') // Doble verificación
+      )
+    )
+    .returning();
+
+  if (!updated) {
+    throw new Error('No se pudo iniciar el envío. La campaña puede haber cambiado de estado.');
+  }
+
+  // 3. VERIFICAR LÍMITE DIARIO
+  const recipients = await getCampaignRecipients(campaignId);
+  const limitCheck = await checkDailyEmailLimit(recipients.length);
+
+  if (!limitCheck.allowed) {
+    await db.update(emailCampaigns)
+      .set({ status: 'draft', errorLog: limitCheck.message })
+      .where(eq(emailCampaigns.id, campaignId));
+    throw new Error(limitCheck.message);
+  }
+
+  // 4. ENVÍO CON MANEJO DE ERRORES
+  try {
+    const result = await processCampaignSend(campaign, recipients);
+    return result;
+  } catch (error) {
+    // Revertir a draft si falla completamente
+    await db.update(emailCampaigns)
+      .set({
+        status: 'failed',
+        errorLog: error instanceof Error ? error.message : 'Error desconocido'
+      })
+      .where(eq(emailCampaigns.id, campaignId));
+    throw error;
+  }
+}
+```
+
+### 4. Envío Robusto con Reintentos
+
+```typescript
+// server/services/campaign-sender.ts
+
+async function processCampaignSend(campaign: Campaign, recipients: Recipient[]) {
+  const resend = new Resend(process.env.RESEND_API_KEY);
+  const batchSize = 5; // Más conservador para evitar rate limits de Resend
+  const delayBetweenBatches = 1000; // 1 segundo entre batches
+  const maxRetries = 2;
+
+  let sentCount = 0;
+  let failedCount = 0;
+  const errors: string[] = [];
+
+  for (let i = 0; i < recipients.length; i += batchSize) {
+    const batch = recipients.slice(i, i + batchSize);
+
+    for (const recipient of batch) {
+      let success = false;
+      let lastError = '';
+
+      for (let attempt = 0; attempt <= maxRetries && !success; attempt++) {
+        try {
+          const response = await resend.emails.send({
+            from: process.env.RESEND_FROM_EMAIL!,
+            to: recipient.email,
+            subject: campaign.subject,
+            html: campaign.htmlContent!,
+            tags: [
+              { name: 'campaign_id', value: campaign.id },
+              { name: 'recipient_type', value: recipient.recipientType || 'unknown' }
+            ]
+          });
+
+          // Actualizar destinatario como enviado
+          await db.update(emailCampaignRecipients)
+            .set({
+              status: 'sent',
+              resendId: response.data?.id,
+              sentAt: new Date(),
+              retryCount: attempt
+            })
+            .where(eq(emailCampaignRecipients.id, recipient.id));
+
+          sentCount++;
+          success = true;
+
+        } catch (error) {
+          lastError = error instanceof Error ? error.message : 'Error desconocido';
+
+          // Si es rate limit, esperar más
+          if (lastError.includes('rate') || lastError.includes('429')) {
+            await new Promise(r => setTimeout(r, 5000));
+          } else if (attempt < maxRetries) {
+            await new Promise(r => setTimeout(r, 1000));
+          }
+        }
+      }
+
+      if (!success) {
+        await db.update(emailCampaignRecipients)
+          .set({
+            status: 'failed',
+            errorMessage: lastError,
+            retryCount: maxRetries + 1
+          })
+          .where(eq(emailCampaignRecipients.id, recipient.id));
+
+        failedCount++;
+        errors.push(`${recipient.email}: ${lastError}`);
+      }
+    }
+
+    // Pausa entre batches
+    if (i + batchSize < recipients.length) {
+      await new Promise(r => setTimeout(r, delayBetweenBatches));
+    }
+  }
+
+  // Actualizar campaña con resultados
+  const finalStatus = failedCount === recipients.length ? 'failed' : 'sent';
+
+  await db.update(emailCampaigns)
+    .set({
+      status: finalStatus,
+      sentCount,
+      failedCount,
+      sentAt: new Date(),
+      errorLog: errors.length > 0 ? errors.slice(0, 20).join('\n') : null // Guardar primeros 20 errores
+    })
+    .where(eq(emailCampaigns.id, campaign.id));
+
+  return {
+    success: finalStatus === 'sent',
+    sentCount,
+    failedCount,
+    totalRecipients: recipients.length
+  };
+}
+```
+
+---
+
+## VALIDACIONES DE UI (FRONTEND)
+
+```typescript
+// client/src/components/campaigns/CampaignEditor.tsx
+
+// Validaciones antes de habilitar botón "Enviar"
+function canSendCampaign(campaign: Campaign): {
+  canSend: boolean;
+  errors: string[]
+} {
+  const errors: string[] = [];
+
+  // Título y asunto
+  if (!campaign.title?.trim()) errors.push('Falta el título');
+  if (!campaign.subject?.trim()) errors.push('Falta el asunto del correo');
+  if (campaign.subject && campaign.subject.length > 200) {
+    errors.push('El asunto es demasiado largo (máx 200 caracteres)');
+  }
+
+  // Contenido mínimo
+  const blocks = campaign.content as ContentBlock[] || [];
+  if (blocks.length === 0) {
+    errors.push('Agrega al menos un bloque de contenido');
+  }
+
+  // Verificar que haya contenido visible (no solo divisores)
+  const hasVisibleContent = blocks.some(b =>
+    ['header', 'text', 'image', 'button', 'video'].includes(b.type)
+  );
+  if (!hasVisibleContent) {
+    errors.push('Agrega contenido visible (texto, imagen o botón)');
+  }
+
+  // Destinatarios
+  if (!campaign.recipientType) {
+    errors.push('Selecciona los destinatarios');
+  }
+  if (campaign.recipientType === 'custom' &&
+      (!campaign.recipientIds || campaign.recipientIds.length === 0)) {
+    errors.push('Selecciona al menos un destinatario');
+  }
+
+  // Estado
+  if (campaign.status !== 'draft') {
+    errors.push('Solo se pueden enviar campañas en borrador');
+  }
+
+  return {
+    canSend: errors.length === 0,
+    errors
+  };
+}
+```
+
+---
+
+## ENDPOINTS API CON MANEJO DE ERRORES
+
+```typescript
+// server/routes/campaigns.ts
+import { Router } from 'express';
+import { requireAuth, requirePermission } from '../middleware/auth';
+import { sendCampaignLimiter, uploadImageLimiter } from '../middleware/campaign-rate-limit';
+
+const router = Router();
+
+// Middleware de permisos para todas las rutas
+router.use(requireAuth);
+router.use(requirePermission('campaigns.send'));
+
+// GET /api/campaigns - Listar campañas
+router.get('/', async (req, res) => {
+  try {
+    const campaigns = await db.query.emailCampaigns.findMany({
+      orderBy: [desc(emailCampaigns.createdAt)],
+      limit: 50
+    });
+    res.json({ campaigns, total: campaigns.length });
+  } catch (error) {
+    console.error('[CAMPAIGNS] Error listando:', error);
+    res.status(500).json({ error: 'Error al obtener campañas' });
+  }
+});
+
+// POST /api/campaigns - Crear campaña
+router.post('/', async (req, res) => {
+  try {
+    const validated = createCampaignSchema.parse(req.body);
+
+    const [campaign] = await db.insert(emailCampaigns)
+      .values({
+        ...validated,
+        content: [],
+        status: 'draft',
+        sentBy: req.user!.id
+      })
+      .returning();
+
+    res.status(201).json({ campaign });
+  } catch (error) {
+    if (error instanceof z.ZodError) {
+      return res.status(400).json({
+        error: 'Datos inválidos',
+        details: error.errors
+      });
+    }
+    console.error('[CAMPAIGNS] Error creando:', error);
+    res.status(500).json({ error: 'Error al crear campaña' });
+  }
+});
+
+// PUT /api/campaigns/:id/content - Actualizar contenido
+router.put('/:id/content', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { blocks } = updateContentSchema.parse(req.body);
+
+    // Verificar que la campaña existe y está en draft
+    const campaign = await db.query.emailCampaigns.findFirst({
+      where: eq(emailCampaigns.id, id)
+    });
+
+    if (!campaign) {
+      return res.status(404).json({ error: 'Campaña no encontrada' });
+    }
+
+    if (campaign.status !== 'draft') {
+      return res.status(400).json({
+        error: 'No se puede editar una campaña que ya fue enviada'
+      });
+    }
+
+    // Generar HTML
+    const htmlContent = generateEmailHTML(blocks, campaign.title);
+
+    const [updated] = await db.update(emailCampaigns)
+      .set({
+        content: blocks,
+        htmlContent,
+        updatedAt: new Date()
+      })
+      .where(eq(emailCampaigns.id, id))
+      .returning();
+
+    res.json({ campaign: updated });
+  } catch (error) {
+    if (error instanceof z.ZodError) {
+      return res.status(400).json({
+        error: 'Contenido inválido',
+        details: error.errors
+      });
+    }
+    console.error('[CAMPAIGNS] Error actualizando contenido:', error);
+    res.status(500).json({ error: 'Error al actualizar contenido' });
+  }
+});
+
+// POST /api/campaigns/:id/send - Enviar campaña
+router.post('/:id/send', sendCampaignLimiter, async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    // Preparar destinatarios
+    const campaign = await db.query.emailCampaigns.findFirst({
+      where: eq(emailCampaigns.id, id)
+    });
+
+    if (!campaign) {
+      return res.status(404).json({ error: 'Campaña no encontrada' });
+    }
+
+    // Obtener destinatarios y guardarlos en la tabla de recipients
+    const recipients = await getRecipientsForCampaign(campaign);
+
+    if (recipients.length === 0) {
+      return res.status(400).json({ error: 'No hay destinatarios para esta campaña' });
+    }
+
+    // Insertar destinatarios
+    await db.insert(emailCampaignRecipients)
+      .values(recipients.map(r => ({
+        campaignId: id,
+        recipientId: r.id,
+        email: r.email,
+        name: r.name,
+        recipientType: r.type,
+        status: 'pending'
+      })));
+
+    // Actualizar total
+    await db.update(emailCampaigns)
+      .set({ totalRecipients: recipients.length })
+      .where(eq(emailCampaigns.id, id));
+
+    // Enviar
+    const result = await sendCampaign(id, req.user!.id);
+
+    res.json({
+      success: true,
+      message: `Campaña enviada: ${result.sentCount} de ${result.totalRecipients} emails`,
+      ...result
+    });
+
+  } catch (error) {
+    console.error('[CAMPAIGNS] Error enviando:', error);
+    res.status(500).json({
+      error: error instanceof Error ? error.message : 'Error al enviar campaña'
+    });
+  }
+});
+
+// POST /api/campaigns/:id/test - Enviar email de prueba
+router.post('/:id/test', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { email } = req.body;
+
+    if (!email || !z.string().email().safeParse(email).success) {
+      return res.status(400).json({ error: 'Email de prueba inválido' });
+    }
+
+    const campaign = await db.query.emailCampaigns.findFirst({
+      where: eq(emailCampaigns.id, id)
+    });
+
+    if (!campaign || !campaign.htmlContent) {
+      return res.status(400).json({ error: 'Campaña sin contenido' });
+    }
+
+    const resend = new Resend(process.env.RESEND_API_KEY);
+
+    await resend.emails.send({
+      from: process.env.RESEND_FROM_EMAIL!,
+      to: email,
+      subject: `[PRUEBA] ${campaign.subject}`,
+      html: campaign.htmlContent
+    });
+
+    res.json({ success: true, message: `Email de prueba enviado a ${email}` });
+
+  } catch (error) {
+    console.error('[CAMPAIGNS] Error enviando prueba:', error);
+    res.status(500).json({ error: 'Error al enviar email de prueba' });
+  }
+});
+
+// POST /api/campaigns/:id/images - Subir imagen
+router.post('/:id/images', uploadImageLimiter, upload.single('image'), async (req, res) => {
+  try {
+    const { id } = req.params;
+    const file = req.file;
+
+    if (!file) {
+      return res.status(400).json({ error: 'No se recibió ninguna imagen' });
+    }
+
+    // Validar tipo y tamaño
+    const allowedTypes = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
+    if (!allowedTypes.includes(file.mimetype)) {
+      return res.status(400).json({ error: 'Tipo de archivo no permitido' });
+    }
+
+    if (file.size > 5 * 1024 * 1024) {
+      return res.status(400).json({ error: 'La imagen excede el límite de 5MB' });
+    }
+
+    // Guardar imagen (en public/campaigns/ o servicio externo)
+    const filename = `${id}-${Date.now()}-${file.originalname}`;
+    const url = await saveImage(file, filename);
+
+    // Registrar en BD
+    const [image] = await db.insert(campaignImages)
+      .values({
+        campaignId: id,
+        filename,
+        originalName: file.originalname,
+        url,
+        size: file.size,
+        mimeType: file.mimetype,
+        uploadedBy: req.user!.id
+      })
+      .returning();
+
+    res.json({ url: image.url, id: image.id });
+
+  } catch (error) {
+    console.error('[CAMPAIGNS] Error subiendo imagen:', error);
+    res.status(500).json({ error: 'Error al subir imagen' });
+  }
+});
+
+export default router;
+```
+
+---
+
+## PRUEBAS AUTOMATIZADAS
+
+```typescript
+// server/tests/campaigns.test.ts
+
+describe('Sistema de Campañas', () => {
+
+  describe('Validaciones', () => {
+    it('rechaza campaña sin título', async () => {
+      const res = await request(app)
+        .post('/api/campaigns')
+        .send({ subject: 'Test', recipientType: 'distributors' });
+      expect(res.status).toBe(400);
+      expect(res.body.error).toContain('título');
+    });
+
+    it('rechaza asunto mayor a 200 caracteres', async () => {
+      const res = await request(app)
+        .post('/api/campaigns')
+        .send({
+          title: 'Test',
+          subject: 'x'.repeat(201),
+          recipientType: 'distributors'
+        });
+      expect(res.status).toBe(400);
+    });
+
+    it('rechaza tipo de destinatario inválido', async () => {
+      const res = await request(app)
+        .post('/api/campaigns')
+        .send({
+          title: 'Test',
+          subject: 'Test',
+          recipientType: 'invalid'
+        });
+      expect(res.status).toBe(400);
+    });
+  });
+
+  describe('Envío', () => {
+    it('no permite enviar campaña ya enviada', async () => {
+      // Crear y enviar campaña
+      const campaign = await createTestCampaign({ status: 'sent' });
+
+      const res = await request(app)
+        .post(`/api/campaigns/${campaign.id}/send`);
+
+      expect(res.status).toBe(500);
+      expect(res.body.error).toContain('ya fue enviada');
+    });
+
+    it('no permite enviar campaña sin contenido', async () => {
+      const campaign = await createTestCampaign({ content: [] });
+
+      const res = await request(app)
+        .post(`/api/campaigns/${campaign.id}/send`);
+
+      expect(res.status).toBe(400);
+    });
+
+    it('respeta límite de rate limiting', async () => {
+      // Enviar 4 campañas rápidamente (límite es 3/hora)
+      for (let i = 0; i < 4; i++) {
+        const campaign = await createTestCampaign();
+        const res = await request(app)
+          .post(`/api/campaigns/${campaign.id}/send`);
+
+        if (i < 3) {
+          expect(res.status).toBe(200);
+        } else {
+          expect(res.status).toBe(429);
+        }
+      }
+    });
+  });
+
+  describe('Imágenes', () => {
+    it('rechaza archivos no imagen', async () => {
+      const res = await request(app)
+        .post('/api/campaigns/test-id/images')
+        .attach('image', Buffer.from('test'), { filename: 'test.txt' });
+
+      expect(res.status).toBe(400);
+    });
+
+    it('rechaza imágenes mayores a 5MB', async () => {
+      const largeBuffer = Buffer.alloc(6 * 1024 * 1024);
+
+      const res = await request(app)
+        .post('/api/campaigns/test-id/images')
+        .attach('image', largeBuffer, { filename: 'large.jpg' });
+
+      expect(res.status).toBe(400);
+    });
+  });
+});
+```
+
+---
+
+## CHECKLIST DE ROBUSTEZ
+
+- [ ] Validación Zod en todos los endpoints
+- [ ] Rate limiting: 3 envíos/hora, 20 imágenes/hora
+- [ ] Límite diario de emails (100 para Resend free)
+- [ ] Prevención de doble envío (estado 'sending')
+- [ ] Reintentos automáticos (máx 2) para emails fallidos
+- [ ] Logs de errores en campaña y por destinatario
+- [ ] Transacciones atómicas para cambios de estado
+- [ ] Validación de imágenes (tipo, tamaño)
+- [ ] Sanitización de HTML en bloques de texto
+- [ ] Email de prueba antes de envío masivo
+- [ ] Botón "Enviar" deshabilitado si hay errores de validación
+
+---
+
+## NOTAS IMPORTANTES
+
+1. **Imágenes**: Guardar en `public/campaigns/` con limpieza automática de imágenes huérfanas
+2. **Videos**: Solo thumbnail + link (los videos no se embeben en emails)
+3. **Resend Limits**: Plan gratuito = 100 emails/día, 3000/mes
+4. **HTML**: Usar tablas, CSS inline, sin JavaScript, sanitizar texto
+5. **Testing**: SIEMPRE enviar email de prueba antes del envío masivo
+6. **Logging**: Guardar errores detallados para debugging
+7. **Concurrencia**: Batch de 5 emails con 1 segundo de pausa entre batches

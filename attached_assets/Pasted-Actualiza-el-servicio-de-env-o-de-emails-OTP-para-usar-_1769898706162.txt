@@ -1,0 +1,53 @@
+Actualiza el servicio de envío de emails OTP para usar este template HTML con el logo de AIRpipe.
+
+Busca donde se envía el email con Resend (probablemente en server/services/email.ts o similar) y reemplaza el HTML del email OTP con este:
+
+const otpEmailTemplate = (code: string, companyName: string) => `
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+</head>
+<body style="margin:0;padding:0;background-color:#f4f4f5;font-family:Arial,sans-serif;">
+  <table width="100%" cellpadding="0" cellspacing="0" style="background-color:#f4f4f5;padding:40px 20px;">
+    <tr>
+      <td align="center">
+        <table width="100%" style="max-width:500px;background-color:#ffffff;border-radius:8px;overflow:hidden;box-shadow:0 4px 6px rgba(0,0,0,0.1);">
+          <tr>
+            <td style="background-color:#ffffff;padding:30px;text-align:center;border-bottom:3px solid #1e88e5;">
+              <img src="https://res.cloudinary.com/dszmvj8zh/image/upload/v1769897981/AIRpipe_Logo.png" alt="AIRpipe" width="180" style="max-width:180px;height:auto;">
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:40px 30px;text-align:center;">
+              <p style="color:#374151;font-size:16px;margin:0 0 10px;">Hola <strong>${companyName}</strong>,</p>
+              <p style="color:#6b7280;font-size:14px;margin:0 0 30px;">Tu código de verificación es:</p>
+              <div style="background:linear-gradient(135deg,#1e88e5 0%,#283593 100%);border-radius:12px;padding:25px;margin:0 0 30px;">
+                <span style="font-size:40px;font-weight:bold;letter-spacing:10px;color:#ffffff;">${code}</span>
+              </div>
+              <p style="color:#6b7280;font-size:14px;margin:0;">Este código expira en <strong>10 minutos</strong>.</p>
+              <p style="color:#9ca3af;font-size:12px;margin:20px 0 0;">Si no solicitaste este código, ignora este mensaje.</p>
+            </td>
+          </tr>
+          <tr>
+            <td style="background-color:#f9fafb;padding:20px;text-align:center;border-top:1px solid #e5e7eb;">
+              <p style="color:#9ca3af;font-size:12px;margin:0;">© 2026 AIRpipe - Sistema de Cotizaciones B2B</p>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>
+`;
+
+Luego usa esta función cuando envíes el email:
+
+await resend.emails.send({
+  from: 'AIRpipe <noreply@tudominio.com>',
+  to: [userEmail],
+  subject: `Tu código de acceso: ${code}`,
+  html: otpEmailTemplate(code, companyName || 'Usuario'),
+});

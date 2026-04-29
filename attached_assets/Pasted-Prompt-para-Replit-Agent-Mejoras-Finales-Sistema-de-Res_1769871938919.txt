@@ -1,0 +1,1926 @@
+Prompt para Replit Agent - Mejoras Finales + Sistema de Respaldos
+
+## RESUMEN DE CAMBIOS REQUERIDOS
+
+1. **Implementar Rate Limiting** (seguridad)
+2. **Proteger endpoints expuestos** (/api/orders, /api/distributors)
+3. **Validar longitud de email** (máximo 255 caracteres)
+4. **Limpieza automática de datos temporales** (códigos OTP, sesiones)
+5. **Sistema de Respaldos para SuperAdmin** (NUEVO)
+
+---
+
+## 1. IMPLEMENTAR RATE LIMITING (CRÍTICO)
+
+### Instalar dependencia:
+```bash
+npm install express-rate-limit
+```
+
+### Crear middleware de rate limiting:
+
+```typescript
+// server/middleware/rateLimit.ts
+
+import rateLimit from 'express-rate-limit';
+
+// Rate limiter para login (solicitar código)
+export const loginRateLimiter = rateLimit({
+  windowMs: 60 * 1000, // 1 minuto
+  max: 5, // máximo 5 intentos por minuto
+  message: {
+    error: 'Demasiados intentos de inicio de sesión. Espera 1 minuto.',
+    code: 'RATE_LIMIT_EXCEEDED',
+    retryAfter: 60
+  },
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => {
+    // Usar IP + email para el límite
+    return `${req.ip}-${req.body?.email || 'unknown'}`;
+  }
+});
+
+// Rate limiter para verificación de OTP
+export const otpRateLimiter = rateLimit({
+  windowMs: 60 * 1000, // 1 minuto
+  max: 3, // máximo 3 intentos de código por minuto
+  message: {
+    error: 'Demasiados intentos de verificación. Espera 1 minuto.',
+    code: 'OTP_RATE_LIMIT_EXCEEDED',
+    retryAfter: 60
+  },
+  keyGenerator: (req) => {
+    return `${req.ip}-otp-${req.body?.email || 'unknown'}`;
+  }
+});
+
+// Rate limiter general para API
+export const apiRateLimiter = rateLimit({
+  windowMs: 60 * 1000, // 1 minuto
+  max: 100, // 100 requests por minuto
+  message: {
+    error: 'Límite de solicitudes excedido. Espera un momento.',
+    code: 'API_RATE_LIMIT_EXCEEDED'
+  }
+});
+
+// Rate limiter para creación de recursos (cotizaciones, órdenes)
+export const createRateLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 20, // 20 creaciones por minuto
+  message: {
+    error: 'Estás creando recursos muy rápido. Espera un momento.',
+    code: 'CREATE_RATE_LIMIT_EXCEEDED'
+  }
+});
+```
+
+### Aplicar rate limiters en rutas:
+
+```typescript
+// server/routes/auth.ts
+import { loginRateLimiter, otpRateLimiter } from '../middleware/rateLimit';
+
+router.post('/api/auth/login', loginRateLimiter, requestLogin);
+router.post('/api/auth/verify-otp', otpRateLimiter, verifyOTP);
+router.post('/api/auth/resend-code', loginRateLimiter, resendCode);
+```
+
+```typescript
+// server/index.ts o app.ts
+import { apiRateLimiter } from './middleware/rateLimit';
+
+// Aplicar a todas las rutas de API
+app.use('/api', apiRateLimiter);
+```
+
+---
+
+## 2. PROTEGER ENDPOINTS EXPUESTOS
+
+### Agregar middleware de autenticación a rutas faltantes:
+
+```typescript
+// server/routes/orders.ts
+import { requireAuth } from '../middleware/auth';
+
+// ANTES (expuesto):
+// router.get('/api/orders', getOrders);
+
+// DESPUÉS (protegido):
+router.get('/api/orders', requireAuth, getOrders);
+router.get('/api/orders/:id', requireAuth, getOrderById);
+router.post('/api/orders', requireAuth, createOrder);
+router.put('/api/orders/:id', requireAuth, updateOrder);
+```
+
+```typescript
+// server/routes/distributors.ts
+import { requireAuth, requireRole } from '../middleware/auth';
+
+// Solo admin y superadmin pueden ver lista de distribuidores
+router.get('/api/distributors', requireAuth, requireRole('admin', 'superadmin'), getDistributors);
+router.get('/api/distributors/:id', requireAuth, requireRole('admin', 'superadmin'), getDistributorById);
+```
+
+---
+
+## 3. VALIDAR LONGITUD DE EMAIL
+
+```typescript
+// server/routes/auth.ts
+
+async function requestLogin(req, res) {
+  const { email } = req.body;
+
+  // Validar que email existe
+  if (!email) {
+    return res.status(400).json({ error: 'Email requerido', code: 'EMAIL_REQUIRED' });
+  }
+
+  // NUEVO: Validar longitud máxima
+  if (email.length > 255) {
+    return res.status(400).json({ error: 'Email demasiado largo', code: 'EMAIL_TOO_LONG' });
+  }
+
+  // Validar formato básico
+  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  if (!emailRegex.test(email)) {
+    return res.status(400).json({ error: 'Email inválido', code: 'INVALID_EMAIL' });
+  }
+
+  // ... resto del código
+}
+```
+
+---
+
+## 4. LIMPIEZA AUTOMÁTICA DE DATOS TEMPORALES
+
+### Instalar dependencia para cron jobs:
+```bash
+npm install node-cron
+```
+
+### Crear servicio de limpieza:
+
+```typescript
+// server/services/cleanupService.ts
+
+import cron from 'node-cron';
+import { db } from '../db';
+
+export function initCleanupJobs() {
+  // Limpiar códigos OTP expirados cada 15 minutos
+  cron.schedule('*/15 * * * *', async () => {
+    try {
+      const result = await db.verificationCodes.deleteMany({
+        where: {
+          OR: [
+            { expiresAt: { lt: new Date() } },
+            { used: true, createdAt: { lt: new Date(Date.now() - 24 * 60 * 60 * 1000) } }
+          ]
+        }
+      });
+      console.log(`[Cleanup] Eliminados ${result.count} códigos OTP expirados`);
+    } catch (error) {
+      console.error('[Cleanup] Error limpiando códigos OTP:', error);
+    }
+  });
+
+  // Limpiar sesiones expiradas cada hora
+  cron.schedule('0 * * * *', async () => {
+    try {
+      const result = await db.sessions.deleteMany({
+        where: { expiresAt: { lt: new Date() } }
+      });
+      console.log(`[Cleanup] Eliminadas ${result.count} sesiones expiradas`);
+    } catch (error) {
+      console.error('[Cleanup] Error limpiando sesiones:', error);
+    }
+  });
+
+  // Limpiar notificaciones leídas de más de 30 días (diariamente a las 3 AM)
+  cron.schedule('0 3 * * *', async () => {
+    try {
+      const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+      const result = await db.notifications.deleteMany({
+        where: {
+          isRead: true,
+          createdAt: { lt: thirtyDaysAgo }
+        }
+      });
+      console.log(`[Cleanup] Eliminadas ${result.count} notificaciones antiguas`);
+    } catch (error) {
+      console.error('[Cleanup] Error limpiando notificaciones:', error);
+    }
+  });
+
+  console.log('[Cleanup] Jobs de limpieza inicializados');
+}
+```
+
+### Inicializar en el servidor:
+
+```typescript
+// server/index.ts
+import { initCleanupJobs } from './services/cleanupService';
+
+// Después de inicializar la app
+initCleanupJobs();
+```
+
+---
+
+## 5. SISTEMA DE RESPALDOS PARA SUPERADMIN (NUEVO)
+
+### 5.1 Crear tabla para registro de respaldos
+
+```prisma
+// schema.prisma
+
+model Backup {
+  id            String   @id @default(uuid())
+  filename      String
+  fileSize      Int      // Tamaño en bytes
+  tablesIncluded String[] // Tablas respaldadas
+  recordCounts  Json     // { users: 50, products: 370, ... }
+  status        String   @default("completed") // completed, failed, in_progress
+  createdBy     String
+  creator       User     @relation(fields: [createdBy], references: [id])
+  downloadUrl   String?
+  expiresAt     DateTime // Los respaldos expiran después de 7 días
+  notes         String?
+  createdAt     DateTime @default(now())
+
+  @@index([createdBy])
+  @@index([createdAt])
+}
+```
+
+### 5.2 Servicio de respaldos (Crear + Restaurar)
+
+```typescript
+// server/services/backupService.ts
+
+import { db } from '../db';
+import { createWriteStream, existsSync, mkdirSync, readFileSync } from 'fs';
+import { join } from 'path';
+
+const BACKUP_DIR = './backups';
+const BACKUP_EXPIRY_DAYS = 7;
+
+// Asegurar que existe el directorio
+if (!existsSync(BACKUP_DIR)) {
+  mkdirSync(BACKUP_DIR, { recursive: true });
+}
+
+interface BackupOptions {
+  tables?: string[];
+  createdBy: string;
+  notes?: string;
+}
+
+export async function createBackup(options: BackupOptions) {
+  const { createdBy, notes } = options;
+  const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const filename = `backup-airpipe-${timestamp}.json`;
+  const filepath = join(BACKUP_DIR, filename);
+
+  // Crear registro de backup en progreso
+  const backup = await db.backup.create({
+    data: {
+      filename,
+      fileSize: 0,
+      tablesIncluded: [],
+      recordCounts: {},
+      status: 'in_progress',
+      createdBy,
+      expiresAt: new Date(Date.now() + BACKUP_EXPIRY_DAYS * 24 * 60 * 60 * 1000),
+      notes,
+    }
+  });
+
+  try {
+    // Tablas a respaldar
+    const tablesToBackup = options.tables || [
+      'users',
+      'products',
+      'customers',
+      'quotes',
+      'quoteItems',
+      'purchaseOrders',
+      'purchaseOrderItems',
+      'projects',
+      'projectUpdates',
+      'rebatePeriods',
+      'rebateRecords',
+    ];
+
+    const backupData: Record<string, any[]> = {};
+    const recordCounts: Record<string, number> = {};
+
+    // Exportar cada tabla
+    for (const table of tablesToBackup) {
+      try {
+        const data = await (db as any)[table].findMany();
+        backupData[table] = data;
+        recordCounts[table] = data.length;
+      } catch (error) {
+        console.warn(`No se pudo respaldar tabla ${table}:`, error);
+        recordCounts[table] = 0;
+      }
+    }
+
+    // Agregar metadata
+    const fullBackup = {
+      metadata: {
+        createdAt: new Date().toISOString(),
+        createdBy,
+        version: '1.0',
+        appVersion: process.env.APP_VERSION || '1.0.0',
+        recordCounts,
+      },
+      data: backupData
+    };
+
+    // Escribir archivo JSON
+    const jsonContent = JSON.stringify(fullBackup, null, 2);
+    const fs = await import('fs/promises');
+    await fs.writeFile(filepath, jsonContent, 'utf-8');
+
+    // Obtener tamaño del archivo
+    const stats = await fs.stat(filepath);
+
+    // Actualizar registro de backup
+    await db.backup.update({
+      where: { id: backup.id },
+      data: {
+        fileSize: stats.size,
+        tablesIncluded: tablesToBackup,
+        recordCounts,
+        status: 'completed',
+        downloadUrl: `/api/admin/backups/${backup.id}/download`,
+      }
+    });
+
+    return {
+      success: true,
+      backupId: backup.id,
+      filename,
+      fileSize: stats.size,
+      recordCounts,
+    };
+
+  } catch (error) {
+    // Marcar como fallido
+    await db.backup.update({
+      where: { id: backup.id },
+      data: {
+        status: 'failed',
+        notes: `Error: ${error.message}`
+      }
+    });
+
+    throw error;
+  }
+}
+
+export async function getBackupList(limit = 20) {
+  return db.backup.findMany({
+    take: limit,
+    orderBy: { createdAt: 'desc' },
+    include: {
+      creator: {
+        select: { email: true, companyName: true }
+      }
+    }
+  });
+}
+
+export async function getBackupById(id: string) {
+  return db.backup.findUnique({
+    where: { id },
+    include: {
+      creator: {
+        select: { email: true, companyName: true }
+      }
+    }
+  });
+}
+
+export async function deleteBackup(id: string) {
+  const backup = await db.backup.findUnique({ where: { id } });
+
+  if (backup) {
+    // Eliminar archivo físico
+    const filepath = join(BACKUP_DIR, backup.filename);
+    try {
+      const fs = await import('fs/promises');
+      await fs.unlink(filepath);
+    } catch (error) {
+      console.warn('No se pudo eliminar archivo de backup:', error);
+    }
+
+    // Eliminar registro
+    await db.backup.delete({ where: { id } });
+  }
+
+  return { success: true };
+}
+
+// Limpiar backups expirados
+export async function cleanupExpiredBackups() {
+  const expired = await db.backup.findMany({
+    where: { expiresAt: { lt: new Date() } }
+  });
+
+  for (const backup of expired) {
+    await deleteBackup(backup.id);
+  }
+
+  return { deleted: expired.length };
+}
+
+// ============================================
+// RESTAURAR RESPALDO
+// ============================================
+
+interface RestoreOptions {
+  restoredBy: string;
+  fileContent: string;
+  mode: 'merge' | 'replace'; // merge = agregar/actualizar, replace = borrar todo y restaurar
+  tables?: string[]; // Tablas específicas a restaurar (opcional)
+}
+
+interface RestoreResult {
+  success: boolean;
+  tablesRestored: string[];
+  recordsRestored: Record<string, { created: number; updated: number; skipped: number }>;
+  errors: string[];
+  warnings: string[];
+}
+
+export async function validateBackupFile(fileContent: string): Promise<{
+  valid: boolean;
+  error?: string;
+  metadata?: any;
+  tables?: string[];
+  recordCounts?: Record<string, number>;
+}> {
+  try {
+    const parsed = JSON.parse(fileContent);
+
+    // Verificar estructura básica
+    if (!parsed.metadata || !parsed.data) {
+      return { valid: false, error: 'Formato de archivo inválido. Falta metadata o data.' };
+    }
+
+    // Verificar versión
+    if (!parsed.metadata.version) {
+      return { valid: false, error: 'Archivo no tiene versión. Puede ser incompatible.' };
+    }
+
+    // Verificar que hay datos
+    const tables = Object.keys(parsed.data);
+    if (tables.length === 0) {
+      return { valid: false, error: 'El archivo no contiene datos para restaurar.' };
+    }
+
+    // Contar registros
+    const recordCounts: Record<string, number> = {};
+    for (const table of tables) {
+      recordCounts[table] = Array.isArray(parsed.data[table]) ? parsed.data[table].length : 0;
+    }
+
+    return {
+      valid: true,
+      metadata: parsed.metadata,
+      tables,
+      recordCounts
+    };
+  } catch (error) {
+    return { valid: false, error: 'El archivo no es un JSON válido.' };
+  }
+}
+
+export async function restoreBackup(options: RestoreOptions): Promise<RestoreResult> {
+  const { restoredBy, fileContent, mode, tables: tablesToRestore } = options;
+
+  const result: RestoreResult = {
+    success: false,
+    tablesRestored: [],
+    recordsRestored: {},
+    errors: [],
+    warnings: []
+  };
+
+  try {
+    // Validar archivo
+    const validation = await validateBackupFile(fileContent);
+    if (!validation.valid) {
+      result.errors.push(validation.error!);
+      return result;
+    }
+
+    const parsed = JSON.parse(fileContent);
+    const backupData = parsed.data;
+
+    // Determinar qué tablas restaurar
+    const availableTables = Object.keys(backupData);
+    const tables = tablesToRestore
+      ? tablesToRestore.filter(t => availableTables.includes(t))
+      : availableTables;
+
+    // Orden de restauración (por dependencias)
+    const tableOrder = [
+      'users',           // Primero usuarios (sin dependencias)
+      'products',        // Productos
+      'customers',       // Clientes (dependen de users)
+      'projects',        // Proyectos (dependen de users)
+      'projectUpdates',  // Actualizaciones de proyectos
+      'quotes',          // Cotizaciones
+      'quoteItems',      // Items de cotización
+      'purchaseOrders',  // Órdenes de compra
+      'purchaseOrderItems', // Items de órdenes
+      'rebatePeriods',   // Períodos de rebate
+      'rebateRecords',   // Registros de rebate
+    ];
+
+    // Ordenar tablas según dependencias
+    const orderedTables = tableOrder.filter(t => tables.includes(t));
+    // Agregar tablas no listadas al final
+    const remainingTables = tables.filter(t => !tableOrder.includes(t));
+    const finalTableOrder = [...orderedTables, ...remainingTables];
+
+    // Si es modo replace, eliminar datos existentes (en orden inverso)
+    if (mode === 'replace') {
+      result.warnings.push('Modo REPLACE: Se eliminarán datos existentes antes de restaurar.');
+
+      // Eliminar en orden inverso para respetar foreign keys
+      for (const table of [...finalTableOrder].reverse()) {
+        try {
+          // No eliminar usuarios admin/superadmin
+          if (table === 'users') {
+            await (db as any)[table].deleteMany({
+              where: { role: { notIn: ['superadmin', 'admin'] } }
+            });
+          } else {
+            await (db as any)[table].deleteMany();
+          }
+        } catch (err: any) {
+          result.warnings.push(`No se pudo limpiar tabla ${table}: ${err.message}`);
+        }
+      }
+    }
+
+    // Restaurar cada tabla
+    for (const table of finalTableOrder) {
+      const records = backupData[table];
+
+      if (!Array.isArray(records) || records.length === 0) {
+        result.warnings.push(`Tabla ${table} vacía o inválida, saltando...`);
+        continue;
+      }
+
+      result.recordsRestored[table] = { created: 0, updated: 0, skipped: 0 };
+
+      for (const record of records) {
+        try {
+          // Limpiar campos que pueden causar problemas
+          const cleanRecord = { ...record };
+          delete cleanRecord.createdAt;
+          delete cleanRecord.updatedAt;
+
+          if (mode === 'merge') {
+            // Intentar upsert (crear o actualizar)
+            const existing = await (db as any)[table].findUnique({
+              where: { id: record.id }
+            });
+
+            if (existing) {
+              await (db as any)[table].update({
+                where: { id: record.id },
+                data: cleanRecord
+              });
+              result.recordsRestored[table].updated++;
+            } else {
+              await (db as any)[table].create({
+                data: { ...cleanRecord, id: record.id }
+              });
+              result.recordsRestored[table].created++;
+            }
+          } else {
+            // Modo replace: solo crear
+            await (db as any)[table].create({
+              data: { ...cleanRecord, id: record.id }
+            });
+            result.recordsRestored[table].created++;
+          }
+        } catch (err: any) {
+          // Si falla un registro, continuar con los demás
+          result.recordsRestored[table].skipped++;
+          if (result.errors.length < 10) {
+            result.errors.push(`Error en ${table} (${record.id}): ${err.message}`);
+          }
+        }
+      }
+
+      result.tablesRestored.push(table);
+    }
+
+    // Log de auditoría
+    await db.auditLogs.create({
+      data: {
+        userId: restoredBy,
+        action: 'backup.restore',
+        entityType: 'backup',
+        newValues: {
+          mode,
+          tablesRestored: result.tablesRestored,
+          recordsRestored: result.recordsRestored,
+          originalMetadata: parsed.metadata
+        },
+        ipAddress: 'system',
+      }
+    });
+
+    result.success = result.errors.length === 0 || result.tablesRestored.length > 0;
+
+    return result;
+
+  } catch (error: any) {
+    result.errors.push(`Error general: ${error.message}`);
+    return result;
+  }
+}
+```
+
+### 5.3 Rutas de API para respaldos
+
+```typescript
+// server/routes/admin/backups.ts
+
+import { Router } from 'express';
+import { requireAuth, requireRole } from '../../middleware/auth';
+import {
+  createBackup,
+  getBackupList,
+  getBackupById,
+  deleteBackup,
+  validateBackupFile,
+  restoreBackup
+} from '../../services/backupService';
+import multer from 'multer';
+
+// Configurar multer para archivos JSON
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 50 * 1024 * 1024 }, // Máximo 50MB
+  fileFilter: (req, file, cb) => {
+    if (file.mimetype === 'application/json' || file.originalname.endsWith('.json')) {
+      cb(null, true);
+    } else {
+      cb(new Error('Solo se permiten archivos JSON'));
+    }
+  }
+});
+import { createReadStream, existsSync } from 'fs';
+import { join } from 'path';
+
+const router = Router();
+
+// Solo SuperAdmin puede acceder a respaldos
+const superAdminOnly = [requireAuth, requireRole('superadmin')];
+
+// GET /api/admin/backups - Listar respaldos
+router.get('/api/admin/backups', ...superAdminOnly, async (req, res) => {
+  try {
+    const backups = await getBackupList();
+
+    // Formatear para el frontend
+    const formatted = backups.map(b => ({
+      id: b.id,
+      filename: b.filename,
+      fileSize: b.fileSize,
+      fileSizeFormatted: formatBytes(b.fileSize),
+      tablesIncluded: b.tablesIncluded,
+      recordCounts: b.recordCounts,
+      status: b.status,
+      createdBy: b.creator?.email || 'Sistema',
+      createdAt: b.createdAt,
+      expiresAt: b.expiresAt,
+      isExpired: new Date(b.expiresAt) < new Date(),
+      notes: b.notes,
+    }));
+
+    res.json(formatted);
+  } catch (error) {
+    res.status(500).json({ error: 'Error al obtener respaldos' });
+  }
+});
+
+// POST /api/admin/backups - Crear nuevo respaldo
+router.post('/api/admin/backups', ...superAdminOnly, async (req, res) => {
+  try {
+    const { tables, notes } = req.body;
+
+    const result = await createBackup({
+      createdBy: req.user.userId,
+      tables,
+      notes,
+    });
+
+    // Log de auditoría
+    await db.auditLogs.create({
+      data: {
+        userId: req.user.userId,
+        action: 'backup.create',
+        entityType: 'backup',
+        entityId: result.backupId,
+        newValues: { filename: result.filename, recordCounts: result.recordCounts },
+        ipAddress: req.ip,
+      }
+    });
+
+    res.json({
+      success: true,
+      message: 'Respaldo creado exitosamente',
+      backup: result
+    });
+  } catch (error) {
+    console.error('Error creando respaldo:', error);
+    res.status(500).json({ error: 'Error al crear respaldo' });
+  }
+});
+
+// GET /api/admin/backups/:id - Obtener detalle de respaldo
+router.get('/api/admin/backups/:id', ...superAdminOnly, async (req, res) => {
+  try {
+    const backup = await getBackupById(req.params.id);
+
+    if (!backup) {
+      return res.status(404).json({ error: 'Respaldo no encontrado' });
+    }
+
+    res.json({
+      ...backup,
+      fileSizeFormatted: formatBytes(backup.fileSize),
+      isExpired: new Date(backup.expiresAt) < new Date(),
+    });
+  } catch (error) {
+    res.status(500).json({ error: 'Error al obtener respaldo' });
+  }
+});
+
+// GET /api/admin/backups/:id/download - Descargar respaldo
+router.get('/api/admin/backups/:id/download', ...superAdminOnly, async (req, res) => {
+  try {
+    const backup = await getBackupById(req.params.id);
+
+    if (!backup) {
+      return res.status(404).json({ error: 'Respaldo no encontrado' });
+    }
+
+    if (backup.status !== 'completed') {
+      return res.status(400).json({ error: 'El respaldo no está disponible' });
+    }
+
+    const filepath = join('./backups', backup.filename);
+
+    if (!existsSync(filepath)) {
+      return res.status(404).json({ error: 'Archivo de respaldo no encontrado' });
+    }
+
+    // Log de descarga
+    await db.auditLogs.create({
+      data: {
+        userId: req.user.userId,
+        action: 'backup.download',
+        entityType: 'backup',
+        entityId: backup.id,
+        ipAddress: req.ip,
+      }
+    });
+
+    res.setHeader('Content-Type', 'application/json');
+    res.setHeader('Content-Disposition', `attachment; filename="${backup.filename}"`);
+
+    const stream = createReadStream(filepath);
+    stream.pipe(res);
+  } catch (error) {
+    res.status(500).json({ error: 'Error al descargar respaldo' });
+  }
+});
+
+// DELETE /api/admin/backups/:id - Eliminar respaldo
+router.delete('/api/admin/backups/:id', ...superAdminOnly, async (req, res) => {
+  try {
+    const backup = await getBackupById(req.params.id);
+
+    if (!backup) {
+      return res.status(404).json({ error: 'Respaldo no encontrado' });
+    }
+
+    await deleteBackup(req.params.id);
+
+    // Log de auditoría
+    await db.auditLogs.create({
+      data: {
+        userId: req.user.userId,
+        action: 'backup.delete',
+        entityType: 'backup',
+        entityId: req.params.id,
+        oldValues: { filename: backup.filename },
+        ipAddress: req.ip,
+      }
+    });
+
+    res.json({ success: true, message: 'Respaldo eliminado' });
+  } catch (error) {
+    res.status(500).json({ error: 'Error al eliminar respaldo' });
+  }
+});
+
+// ============================================
+// RUTAS PARA RESTAURAR RESPALDOS
+// ============================================
+
+// POST /api/admin/backups/validate - Validar archivo de respaldo antes de restaurar
+router.post('/api/admin/backups/validate', ...superAdminOnly, upload.single('file'), async (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ error: 'No se recibió archivo' });
+    }
+
+    const fileContent = req.file.buffer.toString('utf-8');
+    const validation = await validateBackupFile(fileContent);
+
+    if (!validation.valid) {
+      return res.status(400).json({
+        valid: false,
+        error: validation.error
+      });
+    }
+
+    res.json({
+      valid: true,
+      metadata: validation.metadata,
+      tables: validation.tables,
+      recordCounts: validation.recordCounts,
+      totalRecords: Object.values(validation.recordCounts || {}).reduce((a: number, b: any) => a + b, 0),
+      fileSize: req.file.size,
+      fileSizeFormatted: formatBytes(req.file.size)
+    });
+  } catch (error: any) {
+    res.status(500).json({ error: 'Error al validar archivo: ' + error.message });
+  }
+});
+
+// POST /api/admin/backups/restore - Restaurar respaldo
+router.post('/api/admin/backups/restore', ...superAdminOnly, upload.single('file'), async (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ error: 'No se recibió archivo' });
+    }
+
+    const { mode = 'merge', tables } = req.body;
+
+    // Validar modo
+    if (!['merge', 'replace'].includes(mode)) {
+      return res.status(400).json({ error: 'Modo inválido. Usa "merge" o "replace"' });
+    }
+
+    const fileContent = req.file.buffer.toString('utf-8');
+
+    // Primero validar
+    const validation = await validateBackupFile(fileContent);
+    if (!validation.valid) {
+      return res.status(400).json({
+        success: false,
+        error: validation.error
+      });
+    }
+
+    // Ejecutar restauración
+    const result = await restoreBackup({
+      restoredBy: req.user.userId,
+      fileContent,
+      mode: mode as 'merge' | 'replace',
+      tables: tables ? JSON.parse(tables) : undefined
+    });
+
+    if (result.success) {
+      res.json({
+        success: true,
+        message: `Respaldo restaurado en modo ${mode === 'merge' ? 'fusión' : 'reemplazo'}`,
+        tablesRestored: result.tablesRestored,
+        recordsRestored: result.recordsRestored,
+        warnings: result.warnings,
+        errors: result.errors
+      });
+    } else {
+      res.status(400).json({
+        success: false,
+        message: 'Error al restaurar respaldo',
+        errors: result.errors,
+        warnings: result.warnings
+      });
+    }
+  } catch (error: any) {
+    console.error('Error restaurando respaldo:', error);
+    res.status(500).json({ error: 'Error al restaurar respaldo: ' + error.message });
+  }
+});
+
+// Función auxiliar
+function formatBytes(bytes: number): string {
+  if (bytes === 0) return '0 Bytes';
+  const k = 1024;
+  const sizes = ['Bytes', 'KB', 'MB', 'GB'];
+  const i = Math.floor(Math.log(bytes) / Math.log(k));
+  return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
+}
+
+export default router;
+```
+
+### 5.4 Interfaz de Usuario para Respaldos (SuperAdmin) - CREAR Y RESTAURAR
+
+```tsx
+// client/src/pages/admin/Backups.tsx
+
+import { useState, useEffect, useRef } from 'react';
+import { useAuth } from '../../hooks/useAuth';
+
+interface Backup {
+  id: string;
+  filename: string;
+  fileSize: number;
+  fileSizeFormatted: string;
+  tablesIncluded: string[];
+  recordCounts: Record<string, number>;
+  status: 'completed' | 'failed' | 'in_progress';
+  createdBy: string;
+  createdAt: string;
+  expiresAt: string;
+  isExpired: boolean;
+  notes?: string;
+}
+
+interface ValidationResult {
+  valid: boolean;
+  error?: string;
+  metadata?: {
+    createdAt: string;
+    createdBy: string;
+    version: string;
+    appVersion: string;
+  };
+  tables?: string[];
+  recordCounts?: Record<string, number>;
+  totalRecords?: number;
+  fileSize?: number;
+  fileSizeFormatted?: string;
+}
+
+interface RestoreResult {
+  success: boolean;
+  message?: string;
+  tablesRestored?: string[];
+  recordsRestored?: Record<string, { created: number; updated: number; skipped: number }>;
+  warnings?: string[];
+  errors?: string[];
+}
+
+export function BackupsPage() {
+  const { token } = useAuth();
+  const [backups, setBackups] = useState<Backup[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [creating, setCreating] = useState(false);
+  const [error, setError] = useState('');
+  const [success, setSuccess] = useState('');
+
+  // Estados para restaurar respaldo
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [validating, setValidating] = useState(false);
+  const [validationResult, setValidationResult] = useState<ValidationResult | null>(null);
+  const [restoreMode, setRestoreMode] = useState<'merge' | 'replace'>('merge');
+  const [restoring, setRestoring] = useState(false);
+  const [restoreResult, setRestoreResult] = useState<RestoreResult | null>(null);
+  const [showRestoreConfirm, setShowRestoreConfirm] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    loadBackups();
+  }, []);
+
+  async function loadBackups() {
+    try {
+      const res = await fetch('/api/admin/backups', {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      const data = await res.json();
+      setBackups(data);
+    } catch (err) {
+      setError('Error al cargar respaldos');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function handleCreateBackup() {
+    setCreating(true);
+    setError('');
+    setSuccess('');
+
+    try {
+      const res = await fetch('/api/admin/backups', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`
+        },
+        body: JSON.stringify({
+          notes: `Respaldo manual - ${new Date().toLocaleString()}`
+        })
+      });
+
+      const data = await res.json();
+
+      if (!res.ok) {
+        throw new Error(data.error);
+      }
+
+      setSuccess('Respaldo creado exitosamente');
+      loadBackups();
+    } catch (err: any) {
+      setError(err.message || 'Error al crear respaldo');
+    } finally {
+      setCreating(false);
+    }
+  }
+
+  async function handleDownload(backup: Backup) {
+    try {
+      const res = await fetch(`/api/admin/backups/${backup.id}/download`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+
+      if (!res.ok) {
+        throw new Error('Error al descargar');
+      }
+
+      const blob = await res.blob();
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = backup.filename;
+      document.body.appendChild(a);
+      a.click();
+      window.URL.revokeObjectURL(url);
+      document.body.removeChild(a);
+    } catch (err) {
+      setError('Error al descargar respaldo');
+    }
+  }
+
+  async function handleDelete(backup: Backup) {
+    if (!confirm(`¿Eliminar respaldo ${backup.filename}?`)) return;
+
+    try {
+      const res = await fetch(`/api/admin/backups/${backup.id}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` }
+      });
+
+      if (!res.ok) {
+        throw new Error('Error al eliminar');
+      }
+
+      setSuccess('Respaldo eliminado');
+      loadBackups();
+    } catch (err) {
+      setError('Error al eliminar respaldo');
+    }
+  }
+
+  // ============================================
+  // FUNCIONES PARA RESTAURAR RESPALDO
+  // ============================================
+
+  function handleFileSelect(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    // Limpiar estados anteriores
+    setValidationResult(null);
+    setRestoreResult(null);
+    setError('');
+    setSuccess('');
+
+    // Validar que sea JSON
+    if (!file.name.endsWith('.json')) {
+      setError('Solo se permiten archivos JSON');
+      return;
+    }
+
+    // Validar tamaño (máximo 50MB)
+    if (file.size > 50 * 1024 * 1024) {
+      setError('El archivo excede el límite de 50MB');
+      return;
+    }
+
+    setSelectedFile(file);
+    validateFile(file);
+  }
+
+  async function validateFile(file: File) {
+    setValidating(true);
+    setError('');
+
+    try {
+      const formData = new FormData();
+      formData.append('file', file);
+
+      const res = await fetch('/api/admin/backups/validate', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+        body: formData
+      });
+
+      const data = await res.json();
+
+      if (!res.ok || !data.valid) {
+        setValidationResult({ valid: false, error: data.error });
+        setError(data.error || 'Archivo inválido');
+      } else {
+        setValidationResult(data);
+      }
+    } catch (err: any) {
+      setError('Error al validar archivo');
+      setValidationResult({ valid: false, error: 'Error de conexión' });
+    } finally {
+      setValidating(false);
+    }
+  }
+
+  async function handleRestore() {
+    if (!selectedFile || !validationResult?.valid) return;
+
+    setRestoring(true);
+    setError('');
+    setRestoreResult(null);
+
+    try {
+      const formData = new FormData();
+      formData.append('file', selectedFile);
+      formData.append('mode', restoreMode);
+
+      const res = await fetch('/api/admin/backups/restore', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+        body: formData
+      });
+
+      const data = await res.json();
+
+      if (!res.ok || !data.success) {
+        setRestoreResult(data);
+        setError(data.message || data.error || 'Error al restaurar');
+      } else {
+        setRestoreResult(data);
+        setSuccess(data.message || 'Respaldo restaurado exitosamente');
+        loadBackups(); // Recargar lista
+      }
+    } catch (err: any) {
+      setError('Error al restaurar respaldo');
+    } finally {
+      setRestoring(false);
+      setShowRestoreConfirm(false);
+    }
+  }
+
+  function clearRestoreState() {
+    setSelectedFile(null);
+    setValidationResult(null);
+    setRestoreResult(null);
+    setRestoreMode('merge');
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
+  }
+
+  const statusColors = {
+    completed: 'bg-green-500/20 text-green-400',
+    failed: 'bg-red-500/20 text-red-400',
+    in_progress: 'bg-yellow-500/20 text-yellow-400'
+  };
+
+  const statusLabels = {
+    completed: 'Completado',
+    failed: 'Fallido',
+    in_progress: 'En progreso'
+  };
+
+  return (
+    <div className="p-6">
+      {/* Header */}
+      <div className="flex justify-between items-center mb-6">
+        <div>
+          <h1 className="text-2xl font-bold text-white">Respaldos del Sistema</h1>
+          <p className="text-gray-400 mt-1">
+            Gestiona los respaldos de la base de datos
+          </p>
+        </div>
+
+        <button
+          onClick={handleCreateBackup}
+          disabled={creating}
+          className="flex items-center gap-2 bg-blue-500 hover:bg-blue-600 disabled:bg-blue-500/50 text-white px-4 py-2 rounded-lg transition"
+        >
+          {creating ? (
+            <>
+              <svg className="animate-spin h-5 w-5" viewBox="0 0 24 24">
+                <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" fill="none" />
+                <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
+              </svg>
+              Creando...
+            </>
+          ) : (
+            <>
+              <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4" />
+              </svg>
+              Crear Respaldo
+            </>
+          )}
+        </button>
+      </div>
+
+      {/* Mensajes */}
+      {error && (
+        <div className="mb-4 p-3 bg-red-500/20 border border-red-500 rounded-lg text-red-400">
+          {error}
+        </div>
+      )}
+      {success && (
+        <div className="mb-4 p-3 bg-green-500/20 border border-green-500 rounded-lg text-green-400">
+          {success}
+        </div>
+      )}
+
+      {/* Info de respaldos */}
+      <div className="bg-gray-800 rounded-lg p-4 mb-6">
+        <div className="flex items-start gap-3">
+          <svg className="w-6 h-6 text-blue-400 mt-0.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+          </svg>
+          <div>
+            <h3 className="text-white font-medium">Información sobre respaldos</h3>
+            <ul className="text-gray-400 text-sm mt-2 space-y-1">
+              <li>• Los respaldos incluyen: usuarios, productos, cotizaciones, órdenes, clientes y proyectos</li>
+              <li>• Los respaldos expiran automáticamente después de 7 días</li>
+              <li>• Se recomienda crear respaldos antes de cambios importantes</li>
+              <li>• Los respaldos se guardan en formato JSON</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+
+      {/* ============================================ */}
+      {/* SECCIÓN: RESTAURAR RESPALDO */}
+      {/* ============================================ */}
+      <div className="bg-gray-800 rounded-lg p-4 mb-6">
+        <h3 className="text-white font-medium mb-4 flex items-center gap-2">
+          <svg className="w-5 h-5 text-orange-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12" />
+          </svg>
+          Restaurar Respaldo
+        </h3>
+
+        {/* Área de carga de archivo */}
+        <div className="mb-4">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".json"
+            onChange={handleFileSelect}
+            className="hidden"
+            id="backup-file-input"
+          />
+
+          <label
+            htmlFor="backup-file-input"
+            className={`
+              block border-2 border-dashed rounded-lg p-6 text-center cursor-pointer transition
+              ${selectedFile
+                ? 'border-blue-500 bg-blue-500/10'
+                : 'border-gray-600 hover:border-gray-500 hover:bg-gray-700/50'
+              }
+            `}
+          >
+            {validating ? (
+              <div className="flex flex-col items-center gap-2">
+                <svg className="animate-spin h-8 w-8 text-blue-400" viewBox="0 0 24 24">
+                  <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" fill="none" />
+                  <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
+                </svg>
+                <span className="text-gray-300">Validando archivo...</span>
+              </div>
+            ) : selectedFile ? (
+              <div className="flex flex-col items-center gap-2">
+                <svg className="w-8 h-8 text-blue-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+                </svg>
+                <span className="text-white font-medium">{selectedFile.name}</span>
+                <span className="text-gray-400 text-sm">
+                  {(selectedFile.size / 1024).toFixed(2)} KB
+                </span>
+                <span className="text-blue-400 text-sm">Clic para cambiar archivo</span>
+              </div>
+            ) : (
+              <div className="flex flex-col items-center gap-2">
+                <svg className="w-8 h-8 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" />
+                </svg>
+                <span className="text-gray-300">Clic o arrastra un archivo JSON de respaldo</span>
+                <span className="text-gray-500 text-sm">Máximo 50MB</span>
+              </div>
+            )}
+          </label>
+        </div>
+
+        {/* Resultado de validación */}
+        {validationResult && (
+          <div className={`mb-4 p-4 rounded-lg ${
+            validationResult.valid
+              ? 'bg-green-500/10 border border-green-500/30'
+              : 'bg-red-500/10 border border-red-500/30'
+          }`}>
+            {validationResult.valid ? (
+              <div>
+                <div className="flex items-center gap-2 mb-3">
+                  <svg className="w-5 h-5 text-green-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
+                  </svg>
+                  <span className="text-green-400 font-medium">Archivo válido</span>
+                </div>
+
+                {/* Metadata del respaldo */}
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-4">
+                  <div>
+                    <span className="text-gray-400 text-xs">Versión</span>
+                    <p className="text-white">{validationResult.metadata?.version}</p>
+                  </div>
+                  <div>
+                    <span className="text-gray-400 text-xs">Fecha Original</span>
+                    <p className="text-white">
+                      {validationResult.metadata?.createdAt
+                        ? new Date(validationResult.metadata.createdAt).toLocaleDateString('es-MX')
+                        : 'N/A'
+                      }
+                    </p>
+                  </div>
+                  <div>
+                    <span className="text-gray-400 text-xs">Tablas</span>
+                    <p className="text-white">{validationResult.tables?.length || 0}</p>
+                  </div>
+                  <div>
+                    <span className="text-gray-400 text-xs">Total Registros</span>
+                    <p className="text-white">{validationResult.totalRecords?.toLocaleString() || 0}</p>
+                  </div>
+                </div>
+
+                {/* Detalle de tablas */}
+                <div className="mb-4">
+                  <span className="text-gray-400 text-xs">Registros por tabla:</span>
+                  <div className="flex flex-wrap gap-2 mt-2">
+                    {Object.entries(validationResult.recordCounts || {}).map(([table, count]) => (
+                      <span key={table} className="bg-gray-700 px-2 py-1 rounded text-sm">
+                        <span className="text-gray-300">{table}:</span>
+                        <span className="text-white ml-1">{(count as number).toLocaleString()}</span>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Selector de modo de restauración */}
+                <div className="mb-4">
+                  <label className="text-gray-300 text-sm mb-2 block">Modo de restauración:</label>
+                  <div className="flex gap-4">
+                    <label className={`
+                      flex items-center gap-2 p-3 rounded-lg border cursor-pointer transition
+                      ${restoreMode === 'merge'
+                        ? 'border-blue-500 bg-blue-500/20'
+                        : 'border-gray-600 hover:border-gray-500'
+                      }
+                    `}>
+                      <input
+                        type="radio"
+                        name="restoreMode"
+                        value="merge"
+                        checked={restoreMode === 'merge'}
+                        onChange={() => setRestoreMode('merge')}
+                        className="sr-only"
+                      />
+                      <div className={`w-4 h-4 rounded-full border-2 ${
+                        restoreMode === 'merge' ? 'border-blue-500 bg-blue-500' : 'border-gray-500'
+                      }`}>
+                        {restoreMode === 'merge' && (
+                          <div className="w-full h-full rounded-full bg-white scale-50" />
+                        )}
+                      </div>
+                      <div>
+                        <span className="text-white">Fusionar</span>
+                        <p className="text-gray-400 text-xs">Agrega/actualiza registros sin borrar existentes</p>
+                      </div>
+                    </label>
+
+                    <label className={`
+                      flex items-center gap-2 p-3 rounded-lg border cursor-pointer transition
+                      ${restoreMode === 'replace'
+                        ? 'border-red-500 bg-red-500/20'
+                        : 'border-gray-600 hover:border-gray-500'
+                      }
+                    `}>
+                      <input
+                        type="radio"
+                        name="restoreMode"
+                        value="replace"
+                        checked={restoreMode === 'replace'}
+                        onChange={() => setRestoreMode('replace')}
+                        className="sr-only"
+                      />
+                      <div className={`w-4 h-4 rounded-full border-2 ${
+                        restoreMode === 'replace' ? 'border-red-500 bg-red-500' : 'border-gray-500'
+                      }`}>
+                        {restoreMode === 'replace' && (
+                          <div className="w-full h-full rounded-full bg-white scale-50" />
+                        )}
+                      </div>
+                      <div>
+                        <span className="text-white">Reemplazar</span>
+                        <p className="text-gray-400 text-xs">Elimina datos actuales y restaura todo</p>
+                      </div>
+                    </label>
+                  </div>
+                </div>
+
+                {/* Advertencia para modo replace */}
+                {restoreMode === 'replace' && (
+                  <div className="mb-4 p-3 bg-red-500/20 border border-red-500/50 rounded-lg">
+                    <div className="flex items-start gap-2">
+                      <svg className="w-5 h-5 text-red-400 mt-0.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
+                      </svg>
+                      <div>
+                        <span className="text-red-400 font-medium">¡Advertencia!</span>
+                        <p className="text-red-300 text-sm">
+                          El modo Reemplazar eliminará todos los datos actuales (excepto usuarios admin)
+                          y los reemplazará con el respaldo. Esta acción no se puede deshacer.
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Botones de acción */}
+                <div className="flex gap-3">
+                  <button
+                    onClick={() => setShowRestoreConfirm(true)}
+                    disabled={restoring}
+                    className={`
+                      flex items-center gap-2 px-4 py-2 rounded-lg transition
+                      ${restoreMode === 'replace'
+                        ? 'bg-red-500 hover:bg-red-600 disabled:bg-red-500/50'
+                        : 'bg-orange-500 hover:bg-orange-600 disabled:bg-orange-500/50'
+                      } text-white
+                    `}
+                  >
+                    {restoring ? (
+                      <>
+                        <svg className="animate-spin h-4 w-4" viewBox="0 0 24 24">
+                          <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" fill="none" />
+                          <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
+                        </svg>
+                        Restaurando...
+                      </>
+                    ) : (
+                      <>
+                        <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+                        </svg>
+                        Restaurar Respaldo
+                      </>
+                    )}
+                  </button>
+                  <button
+                    onClick={clearRestoreState}
+                    className="px-4 py-2 text-gray-400 hover:text-white transition"
+                  >
+                    Cancelar
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="flex items-center gap-2">
+                <svg className="w-5 h-5 text-red-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
+                </svg>
+                <span className="text-red-400">{validationResult.error}</span>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Resultado de restauración */}
+        {restoreResult && (
+          <div className={`p-4 rounded-lg ${
+            restoreResult.success
+              ? 'bg-green-500/10 border border-green-500/30'
+              : 'bg-red-500/10 border border-red-500/30'
+          }`}>
+            <div className="flex items-center gap-2 mb-3">
+              {restoreResult.success ? (
+                <>
+                  <svg className="w-5 h-5 text-green-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
+                  </svg>
+                  <span className="text-green-400 font-medium">{restoreResult.message}</span>
+                </>
+              ) : (
+                <>
+                  <svg className="w-5 h-5 text-red-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
+                  </svg>
+                  <span className="text-red-400 font-medium">{restoreResult.message || 'Error al restaurar'}</span>
+                </>
+              )}
+            </div>
+
+            {/* Tablas restauradas */}
+            {restoreResult.tablesRestored && restoreResult.tablesRestored.length > 0 && (
+              <div className="mb-3">
+                <span className="text-gray-400 text-sm">Tablas restauradas:</span>
+                <div className="flex flex-wrap gap-2 mt-1">
+                  {restoreResult.tablesRestored.map(table => (
+                    <span key={table} className="bg-green-500/20 text-green-300 px-2 py-1 rounded text-sm">
+                      {table}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Registros restaurados */}
+            {restoreResult.recordsRestored && (
+              <div className="mb-3">
+                <span className="text-gray-400 text-sm">Detalle de registros:</span>
+                <div className="mt-1 grid grid-cols-2 md:grid-cols-3 gap-2">
+                  {Object.entries(restoreResult.recordsRestored).map(([table, counts]) => (
+                    <div key={table} className="bg-gray-700 p-2 rounded text-sm">
+                      <span className="text-gray-300">{table}</span>
+                      <div className="flex gap-2 mt-1 text-xs">
+                        {counts.created > 0 && (
+                          <span className="text-green-400">+{counts.created} nuevos</span>
+                        )}
+                        {counts.updated > 0 && (
+                          <span className="text-blue-400">~{counts.updated} actualizados</span>
+                        )}
+                        {counts.skipped > 0 && (
+                          <span className="text-yellow-400">!{counts.skipped} omitidos</span>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Warnings */}
+            {restoreResult.warnings && restoreResult.warnings.length > 0 && (
+              <div className="mb-2">
+                <span className="text-yellow-400 text-sm">Advertencias:</span>
+                <ul className="mt-1 text-yellow-300 text-sm list-disc list-inside">
+                  {restoreResult.warnings.map((w, i) => (
+                    <li key={i}>{w}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {/* Errors */}
+            {restoreResult.errors && restoreResult.errors.length > 0 && (
+              <div>
+                <span className="text-red-400 text-sm">Errores:</span>
+                <ul className="mt-1 text-red-300 text-sm list-disc list-inside">
+                  {restoreResult.errors.slice(0, 5).map((e, i) => (
+                    <li key={i}>{e}</li>
+                  ))}
+                  {restoreResult.errors.length > 5 && (
+                    <li>... y {restoreResult.errors.length - 5} errores más</li>
+                  )}
+                </ul>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Modal de confirmación */}
+      {showRestoreConfirm && (
+        <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50">
+          <div className="bg-gray-800 rounded-lg p-6 max-w-md mx-4">
+            <h3 className="text-white text-lg font-medium mb-4">Confirmar Restauración</h3>
+
+            <p className="text-gray-300 mb-4">
+              {restoreMode === 'replace' ? (
+                <>
+                  Vas a <span className="text-red-400 font-medium">REEMPLAZAR</span> todos los datos
+                  actuales con el respaldo seleccionado. Esta acción eliminará datos existentes
+                  (excepto usuarios admin) y no se puede deshacer.
+                </>
+              ) : (
+                <>
+                  Vas a <span className="text-orange-400 font-medium">FUSIONAR</span> el respaldo
+                  con los datos actuales. Los registros existentes se actualizarán y los nuevos se agregarán.
+                </>
+              )}
+            </p>
+
+            <p className="text-gray-400 text-sm mb-6">
+              Archivo: <span className="text-white">{selectedFile?.name}</span>
+            </p>
+
+            <div className="flex justify-end gap-3">
+              <button
+                onClick={() => setShowRestoreConfirm(false)}
+                className="px-4 py-2 text-gray-400 hover:text-white transition"
+              >
+                Cancelar
+              </button>
+              <button
+                onClick={handleRestore}
+                className={`
+                  px-4 py-2 rounded-lg text-white transition
+                  ${restoreMode === 'replace'
+                    ? 'bg-red-500 hover:bg-red-600'
+                    : 'bg-orange-500 hover:bg-orange-600'
+                  }
+                `}
+              >
+                Sí, Restaurar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Lista de respaldos */}
+      <div className="bg-gray-800 rounded-lg overflow-hidden">
+        <table className="w-full">
+          <thead className="bg-gray-700">
+            <tr>
+              <th className="text-left text-gray-300 px-4 py-3 font-medium">Archivo</th>
+              <th className="text-left text-gray-300 px-4 py-3 font-medium">Tamaño</th>
+              <th className="text-left text-gray-300 px-4 py-3 font-medium">Registros</th>
+              <th className="text-left text-gray-300 px-4 py-3 font-medium">Estado</th>
+              <th className="text-left text-gray-300 px-4 py-3 font-medium">Fecha</th>
+              <th className="text-left text-gray-300 px-4 py-3 font-medium">Expira</th>
+              <th className="text-right text-gray-300 px-4 py-3 font-medium">Acciones</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-gray-700">
+            {loading ? (
+              <tr>
+                <td colSpan={7} className="text-center py-8 text-gray-400">
+                  Cargando respaldos...
+                </td>
+              </tr>
+            ) : backups.length === 0 ? (
+              <tr>
+                <td colSpan={7} className="text-center py-8 text-gray-400">
+                  No hay respaldos. Crea uno para comenzar.
+                </td>
+              </tr>
+            ) : (
+              backups.map(backup => (
+                <tr key={backup.id} className={backup.isExpired ? 'opacity-50' : ''}>
+                  <td className="px-4 py-3">
+                    <div className="flex items-center gap-2">
+                      <svg className="w-5 h-5 text-blue-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 7v10c0 2 1 3 3 3h10c2 0 3-1 3-3V7c0-2-1-3-3-3H7C5 4 4 5 4 7z" />
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 12h8M8 16h4" />
+                      </svg>
+                      <span className="text-white text-sm font-mono">{backup.filename}</span>
+                    </div>
+                  </td>
+                  <td className="px-4 py-3 text-gray-300 text-sm">
+                    {backup.fileSizeFormatted}
+                  </td>
+                  <td className="px-4 py-3 text-gray-300 text-sm">
+                    {Object.values(backup.recordCounts).reduce((a, b) => a + b, 0).toLocaleString()}
+                  </td>
+                  <td className="px-4 py-3">
+                    <span className={`px-2 py-1 rounded text-xs ${statusColors[backup.status]}`}>
+                      {statusLabels[backup.status]}
+                    </span>
+                  </td>
+                  <td className="px-4 py-3 text-gray-300 text-sm">
+                    {new Date(backup.createdAt).toLocaleDateString('es-MX', {
+                      day: '2-digit',
+                      month: 'short',
+                      year: 'numeric',
+                      hour: '2-digit',
+                      minute: '2-digit'
+                    })}
+                  </td>
+                  <td className="px-4 py-3 text-sm">
+                    {backup.isExpired ? (
+                      <span className="text-red-400">Expirado</span>
+                    ) : (
+                      <span className="text-gray-300">
+                        {new Date(backup.expiresAt).toLocaleDateString('es-MX')}
+                      </span>
+                    )}
+                  </td>
+                  <td className="px-4 py-3 text-right">
+                    <div className="flex justify-end gap-2">
+                      {backup.status === 'completed' && !backup.isExpired && (
+                        <button
+                          onClick={() => handleDownload(backup)}
+                          className="p-2 text-blue-400 hover:bg-blue-500/20 rounded-lg transition"
+                          title="Descargar"
+                        >
+                          <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
+                          </svg>
+                        </button>
+                      )}
+                      <button
+                        onClick={() => handleDelete(backup)}
+                        className="p-2 text-red-400 hover:bg-red-500/20 rounded-lg transition"
+                        title="Eliminar"
+                      >
+                        <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                        </svg>
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
+
+      {/* Detalle de registros del último respaldo */}
+      {backups.length > 0 && backups[0].status === 'completed' && (
+        <div className="mt-6 bg-gray-800 rounded-lg p-4">
+          <h3 className="text-white font-medium mb-3">
+            Detalle del último respaldo ({backups[0].filename})
+          </h3>
+          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-3">
+            {Object.entries(backups[0].recordCounts).map(([table, count]) => (
+              <div key={table} className="bg-gray-700 rounded-lg p-3">
+                <div className="text-gray-400 text-xs uppercase">{table}</div>
+                <div className="text-white text-lg font-semibold">
+                  {(count as number).toLocaleString()}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+```
+
+### 5.5 Agregar ruta al menú de navegación (Solo SuperAdmin)
+
+```tsx
+// En el componente de Sidebar/Navigation
+
+{user.role === 'superadmin' && (
+  <div className="mt-6 pt-6 border-t border-gray-700">
+    <p className="px-4 text-xs font-semibold text-gray-500 uppercase mb-2">
+      Administración
+    </p>
+
+    <NavLink to="/admin/users" icon={UsersIcon}>
+      Gestión de Usuarios
+    </NavLink>
+
+    <NavLink to="/admin/products" icon={PackageIcon}>
+      Gestión de Productos
+    </NavLink>
+
+    <NavLink to="/admin/backups" icon={DatabaseIcon}>
+      Respaldos
+    </NavLink>
+
+    <NavLink to="/admin/audit" icon={ClipboardIcon}>
+      Logs de Auditoría
+    </NavLink>
+  </div>
+)}
+```
+
+### 5.6 Agregar job de limpieza de backups expirados
+
+```typescript
+// En server/services/cleanupService.ts
+
+import { cleanupExpiredBackups } from './backupService';
+
+// Agregar al initCleanupJobs():
+
+// Limpiar backups expirados diariamente a las 4 AM
+cron.schedule('0 4 * * *', async () => {
+  try {
+    const result = await cleanupExpiredBackups();
+    console.log(`[Cleanup] Eliminados ${result.deleted} backups expirados`);
+  } catch (error) {
+    console.error('[Cleanup] Error limpiando backups:', error);
+  }
+});
+```
+
+---
+
+## 6. REGISTRAR RUTAS EN EL SERVIDOR
+
+```typescript
+// server/index.ts
+
+import backupsRouter from './routes/admin/backups';
+
+// Registrar rutas de admin
+app.use(backupsRouter);
+```
+
+---
+
+## 7. DEPENDENCIAS A INSTALAR
+
+```bash
+npm install express-rate-limit node-cron
+npm install -D @types/node-cron
+```
+
+---
+
+## 8. RESUMEN DE ARCHIVOS A CREAR/MODIFICAR
+
+### Nuevos archivos:
+- `server/middleware/rateLimit.ts`
+- `server/services/cleanupService.ts`
+- `server/services/backupService.ts`
+- `server/routes/admin/backups.ts`
+- `client/src/pages/admin/Backups.tsx`
+
+### Archivos a modificar:
+- `prisma/schema.prisma` (agregar modelo Backup)
+- `server/index.ts` (agregar rate limiter, cleanup jobs, rutas)
+- `server/routes/auth.ts` (agregar validación de email largo)
+- `server/routes/orders.ts` (agregar requireAuth)
+- `server/routes/distributors.ts` (agregar requireAuth)
+- Sidebar/Navigation component (agregar link a Respaldos)
+
+---
+
+## 9. ORDEN DE IMPLEMENTACIÓN
+
+1. **Primero:** Instalar dependencias (express-rate-limit, node-cron)
+2. **Segundo:** Crear middleware de rate limiting y aplicar a rutas
+3. **Tercero:** Proteger endpoints expuestos (/api/orders, /api/distributors)
+4. **Cuarto:** Agregar validación de longitud de email
+5. **Quinto:** Agregar modelo Backup a Prisma y migrar
+6. **Sexto:** Crear servicio de backups y rutas de API
+7. **Séptimo:** Crear página de respaldos en el frontend
+8. **Octavo:** Inicializar jobs de limpieza automática
+9. **Noveno:** Probar todo el flujo end-to-end
+
+---
+
+## NOTAS IMPORTANTES
+
+- Los respaldos se guardan como archivos JSON en el servidor
+- Solo el SuperAdmin puede crear, descargar, restaurar y eliminar respaldos
+- Los respaldos expiran automáticamente después de 7 días
+- Todas las acciones de respaldo quedan registradas en audit_logs
+- El rate limiting usa IP + email para mayor precisión
+- Los jobs de limpieza corren automáticamente sin intervención
+
+### Sobre la restauración de respaldos:
+- **Modo Fusión (merge):** Agrega registros nuevos y actualiza existentes sin borrar nada
+- **Modo Reemplazo (replace):** Elimina todos los datos actuales (excepto usuarios admin/superadmin) y restaura desde el respaldo
+- El proceso valida el archivo JSON antes de permitir la restauración
+- Se muestra un preview con las tablas y cantidad de registros antes de confirmar
+- Los usuarios admin y superadmin NUNCA se eliminan (protección de seguridad)
+- La restauración respeta el orden de dependencias entre tablas (foreign keys)
+- Se genera un log de auditoría detallado para cada restauración

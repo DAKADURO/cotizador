@@ -1,0 +1,67 @@
+### PROMPT PARA REPLIT:
+```
+FIX CRITICAL BUG: Login CSRF token missing in auth.tsx
+
+The login form uses raw fetch() without CSRF token, causing "Token CSRF inválido" error in production.
+
+PROBLEM: In client/src/lib/auth.tsx, the functions loginWithPassword(), verifyTwoFactor(), and logout() use direct fetch() calls without the X-CSRF-Token header. The apiRequest() in queryClient.ts correctly handles CSRF, but auth.tsx bypasses it.
+
+FIX: Replace the content of client/src/lib/auth.tsx with this exact code:
+
+1. Add CSRF helper functions BEFORE the interfaces (after imports):
+
+let csrfToken: string | null = null;
+
+async function getCsrfToken(): Promise<string> {
+  if (csrfToken) return csrfToken;
+  const res = await fetch("/api/csrf-token", { credentials: "include" });
+  if (res.ok) {
+    const data = await res.json();
+    csrfToken = data.token;
+    return csrfToken!;
+  }
+  throw new Error("Failed to fetch CSRF token");
+}
+
+function invalidateCsrf() { csrfToken = null; }
+
+async function postWithCsrf(url: string, body: unknown): Promise<Response> {
+  const token = await getCsrfToken();
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-CSRF-Token": token },
+    body: JSON.stringify(body),
+    credentials: "include",
+  });
+  if (res.status === 403) {
+    const cloned = res.clone();
+    const text = await cloned.text();
+    if (text.includes("CSRF")) {
+      invalidateCsrf();
+      const newToken = await getCsrfToken();
+      return fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": newToken },
+        body: JSON.stringify(body),
+        credentials: "include",
+      });
+    }
+  }
+  return res;
+}
+
+2. Replace in loginWithPassword():
+BEFORE: const res = await fetch("/api/auth/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email, password, rememberMe }), credentials: "include", });
+AFTER:  const res = await postWithCsrf("/api/auth/login", { email, password, rememberMe });
+
+3. Replace in verifyTwoFactor():
+BEFORE: const res = await fetch("/api/auth/verify-2fa", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ userId, code }), credentials: "include", });
+AFTER:  const res = await postWithCsrf("/api/auth/verify-2fa", { userId, code });
+
+4. Replace logout():
+BEFORE: fetch("/api/auth/logout", { method: "POST", credentials: "include" });
+AFTER:  getCsrfToken().then(token => { fetch("/api/auth/logout", { method: "POST", headers: { "X-CSRF-Token": token }, credentials: "include" }); }).catch(() => { fetch("/api/auth/logout", { method: "POST", credentials: "include" }); });
+Also add invalidateCsrf(); after setDistributor(null);
+
+DO NOT modify any other files. Only change client/src/lib/auth.tsx.
+After making the change, verify the app builds and starts correctly.

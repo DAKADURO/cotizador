@@ -1,0 +1,899 @@
+# Prompts Finales - El Ultimo 2-5% para Enterprise Completo
+## Sesiones distribuidas, Cola persistente, Cache/CDN, Pen Testing
+
+> Estos 5 prompts cierran el gap final. Ejecuta en orden.
+
+---
+
+## Prompt FINAL.1 - Upstash Redis como Session Store Distribuido
+
+```
+Actua como un experto en infraestructura enterprise distribuida. El sistema actual almacena sesiones en PostgreSQL, lo cual funciona pero tiene dos problemas en cluster mode con PM2:
+1. Cada worker PM2 es un proceso independiente - si un request llega a un worker diferente al que creo la sesion, la sesion existe en DB pero hay latencia innecesaria
+2. Si la DB tiene carga alta, las validaciones de sesion (que ocurren en CADA request) agregan presion
+
+La solucion es usar Redis como cache de sesiones. Vamos a usar Upstash Redis (serverless, free tier: 500K commands/mes).
+
+=== SETUP ===
+
+1. Instala: npm install ioredis
+
+2. Crea `server/utils/redis.ts`:
+
+   import Redis from 'ioredis';
+   import logger from './logger';
+
+   let redisClient: Redis | null = null;
+
+   export function getRedis(): Redis | null {
+     if (!process.env.REDIS_URL) {
+       return null; // Redis opcional - si no esta configurado, funciona sin el
+     }
+
+     if (!redisClient) {
+       redisClient = new Redis(process.env.REDIS_URL, {
+         maxRetriesPerRequest: 3,
+         retryStrategy(times) {
+           if (times > 3) return null; // Stop retrying after 3 attempts
+           return Math.min(times * 200, 2000);
+         },
+         lazyConnect: true,
+         enableOfflineQueue: false,
+       });
+
+       redisClient.on('error', (err) => {
+         logger.warn({ err }, 'Redis connection error - falling back to DB sessions');
+       });
+
+       redisClient.on('connect', () => {
+         logger.info('Redis connected successfully');
+       });
+     }
+
+     return redisClient;
+   }
+
+   export async function connectRedis(): Promise<boolean> {
+     const redis = getRedis();
+     if (!redis) return false;
+     try {
+       await redis.connect();
+       await redis.ping();
+       return true;
+     } catch (err) {
+       logger.warn({ err }, 'Redis unavailable - sessions will use DB only');
+       return false;
+     }
+   }
+
+   export async function disconnectRedis(): Promise<void> {
+     if (redisClient) {
+       await redisClient.quit();
+       redisClient = null;
+     }
+   }
+
+=== SESSION CACHE LAYER ===
+
+3. Crea `server/services/session-cache.ts`:
+
+   import { getRedis } from '../utils/redis';
+   import logger from '../utils/logger';
+
+   const SESSION_PREFIX = 'session:';
+   const SESSION_TTL = 30 * 60; // 30 minutos (idle timeout)
+
+   // Formato del valor en cache
+   interface CachedSession {
+     id: string;
+     distributorId: string;
+     role: string;
+     lastActivityAt: string;
+     expiresAt: string;
+   }
+
+   export async function getCachedSession(token: string): Promise<CachedSession | null> {
+     const redis = getRedis();
+     if (!redis) return null; // Sin Redis, el middleware usa DB directamente
+
+     try {
+       const data = await redis.get(SESSION_PREFIX + token);
+       if (!data) return null;
+       return JSON.parse(data);
+     } catch {
+       return null; // Fallo silencioso, fallback a DB
+     }
+   }
+
+   export async function setCachedSession(token: string, session: CachedSession): Promise<void> {
+     const redis = getRedis();
+     if (!redis) return;
+
+     try {
+       await redis.setex(SESSION_PREFIX + token, SESSION_TTL, JSON.stringify(session));
+     } catch {
+       // Fallo silencioso - la sesion sigue en DB
+     }
+   }
+
+   export async function deleteCachedSession(token: string): Promise<void> {
+     const redis = getRedis();
+     if (!redis) return;
+
+     try {
+       await redis.del(SESSION_PREFIX + token);
+     } catch {
+       // Fallo silencioso
+     }
+   }
+
+   export async function refreshSessionTTL(token: string): Promise<void> {
+     const redis = getRedis();
+     if (!redis) return;
+
+     try {
+       await redis.expire(SESSION_PREFIX + token, SESSION_TTL);
+     } catch {
+       // Fallo silencioso
+     }
+   }
+
+=== INTEGRAR EN AUTH MIDDLEWARE ===
+
+4. En `server/middleware/auth.ts`:
+   - ANTES de buscar la sesion en PostgreSQL, intenta obtenerla de Redis cache:
+
+     import { getCachedSession, setCachedSession, refreshSessionTTL } from '../services/session-cache';
+
+     // En la funcion que valida sesion:
+     const token = req.cookies?.session;
+     if (!token) return res.status(401)...
+
+     // 1. Intentar cache primero
+     let sessionData = await getCachedSession(token);
+
+     if (sessionData) {
+       // Cache hit - refrescar TTL y continuar
+       await refreshSessionTTL(token);
+       req.user = { id: sessionData.distributorId, role: sessionData.role };
+       // Actualizar lastActivityAt en DB de forma asincrona (fire-and-forget)
+       db.update(sessions).set({ lastActivityAt: new Date() }).where(eq(sessions.token, token)).catch(() => {});
+       return next();
+     }
+
+     // 2. Cache miss - buscar en DB (logica existente)
+     const dbSession = await db.query... // lo que ya existe
+     if (!dbSession) return res.status(401)...
+
+     // 3. Poblar cache para proximas requests
+     await setCachedSession(token, {
+       id: dbSession.id,
+       distributorId: dbSession.distributorId,
+       role: dbSession.role || 'distribuidor',
+       lastActivityAt: new Date().toISOString(),
+       expiresAt: dbSession.expiresAt.toISOString()
+     });
+
+=== INTEGRAR EN LOGIN Y LOGOUT ===
+
+5. En la ruta de login (donde se crea la sesion):
+   - Despues de insertar la sesion en DB, tambien cachearla:
+     await setCachedSession(newSession.token, { ... });
+
+6. En la ruta de logout:
+   - Antes o despues de eliminar de DB, eliminar del cache:
+     await deleteCachedSession(token);
+
+=== INTEGRAR EN SERVER STARTUP Y SHUTDOWN ===
+
+7. En `server/index.ts`:
+   - Al iniciar: await connectRedis(); // No falla si Redis no esta configurado
+   - En graceful shutdown: await disconnectRedis();
+
+8. En el health check (`/api/health`):
+   - Agrega check de Redis:
+     redis: { status: redisClient ? 'connected' : 'not_configured' }
+
+9. En `.env.example`:
+   REDIS_URL=redis://default:your_password@your-endpoint.upstash.io:6379  # Upstash Redis (opcional, free tier: 500K cmds/mes)
+
+CRITICO: Todo el sistema DEBE seguir funcionando SIN Redis. Redis es solo un CACHE de sesiones. Si Redis falla o no esta configurado, el sistema usa PostgreSQL directamente como antes. Esto es el patron "cache-aside" con fallback graceful.
+
+Verifica que la app compile y que login/logout funcionen tanto CON como SIN REDIS_URL configurada.
+```
+
+---
+
+## Prompt FINAL.2 - Cola de Jobs Persistente con pg-boss
+
+```
+Actua como un experto en sistemas de colas enterprise. El sistema actual tiene una cola de emails in-memory (email-queue.ts) que pierde los emails pendientes si el proceso se reinicia. Necesito una cola PERSISTENTE usando pg-boss, que usa PostgreSQL (que ya tenemos).
+
+1. Instala: npm install pg-boss
+
+2. Crea `server/services/job-queue.ts`:
+
+   import PgBoss from 'pg-boss';
+   import logger from '../utils/logger';
+
+   let boss: PgBoss | null = null;
+
+   export async function initJobQueue(): Promise<PgBoss> {
+     boss = new PgBoss({
+       connectionString: process.env.DATABASE_URL!,
+       retryLimit: 3,
+       retryDelay: 120,  // 2 minutos entre reintentos
+       retryBackoff: true, // backoff exponencial
+       expireInHours: 24, // jobs expiran despues de 24 horas
+       archiveCompletedAfterSeconds: 86400, // archivar completados despues de 1 dia
+       deleteAfterDays: 7, // eliminar archivados despues de 7 dias
+       monitorStateIntervalMinutes: 5,
+       schema: 'pgboss', // schema separado para no contaminar el esquema principal
+     });
+
+     boss.on('error', (error) => {
+       logger.error({ err: error }, 'pg-boss error');
+     });
+
+     boss.on('monitor-states', (states) => {
+       logger.info({ states }, 'pg-boss queue stats');
+     });
+
+     await boss.start();
+     logger.info('pg-boss job queue started');
+
+     // Registrar workers
+     await registerWorkers(boss);
+
+     return boss;
+   }
+
+   export async function stopJobQueue(): Promise<void> {
+     if (boss) {
+       await boss.stop({ graceful: true, timeout: 10000 });
+       logger.info('pg-boss job queue stopped gracefully');
+     }
+   }
+
+   export function getJobQueue(): PgBoss | null {
+     return boss;
+   }
+
+   // === DEFINICION DE JOBS ===
+
+   // Job: Enviar email
+   interface SendEmailJob {
+     to: string;
+     subject: string;
+     html: string;
+     from?: string;
+     replyTo?: string;
+     source: string; // 'otp' | 'reset' | 'campaign' | 'alert'
+   }
+
+   // Job: Cleanup de sesiones
+   interface SessionCleanupJob {
+     type: 'expired' | 'idle';
+   }
+
+   // Job: Backup automatico
+   interface BackupJob {
+     createdBy: string;
+     notes?: string;
+   }
+
+   async function registerWorkers(boss: PgBoss): Promise<void> {
+
+     // Worker: Enviar email
+     await boss.work<SendEmailJob>('send-email', { teamSize: 2, teamConcurrency: 1 }, async (job) => {
+       const { to, subject, html, from, replyTo, source } = job.data;
+       logger.info({ to: to.substring(0, 3) + '***', source }, 'Processing email job');
+
+       // Importa el servicio de envio de email existente (Resend)
+       // NOTA: Adapta este import al servicio actual de envio de emails
+       const { Resend } = await import('resend');
+       const resend = new Resend(process.env.RESEND_API_KEY);
+
+       await resend.emails.send({
+         from: from || 'AIRpipe <noreply@airpipe.com.mx>',
+         to,
+         subject,
+         html,
+         replyTo
+       });
+
+       logger.info({ to: to.substring(0, 3) + '***', source }, 'Email sent successfully');
+     });
+
+     // Worker: Session cleanup (se puede disparar con cron)
+     await boss.work<SessionCleanupJob>('session-cleanup', async (job) => {
+       logger.info('Running session cleanup job');
+       // Importa y ejecuta la logica de limpieza de sesiones existente
+       // const { cleanExpiredSessions } = await import('./session-cleanup');
+       // await cleanExpiredSessions();
+     });
+
+     // Worker: Backup
+     await boss.work<BackupJob>('create-backup', async (job) => {
+       logger.info('Running backup job');
+       // const { createBackup } = await import('./backup');
+       // await createBackup(job.data);
+     });
+   }
+
+   // === API PUBLICA PARA ENCOLAR JOBS ===
+
+   export async function enqueueEmail(data: SendEmailJob): Promise<string | null> {
+     if (!boss) {
+       logger.warn('Job queue not initialized - email will be sent synchronously');
+       return null;
+     }
+     return await boss.send('send-email', data, {
+       retryLimit: 3,
+       retryDelay: 120,
+       expireInMinutes: 60,
+     });
+   }
+
+   export async function enqueueBackup(data: BackupJob): Promise<string | null> {
+     if (!boss) return null;
+     return await boss.send('create-backup', data, {
+       retryLimit: 1,
+       expireInMinutes: 30,
+     });
+   }
+
+   // Encolar jobs recurrentes (cron-like)
+   export async function scheduleRecurringJobs(): Promise<void> {
+     if (!boss) return;
+
+     // Cleanup de sesiones cada hora
+     await boss.schedule('session-cleanup', '0 * * * *', { type: 'expired' });
+
+     // Backup diario a las 2am
+     if (process.env.BACKUP_CRON_ENABLED === 'true') {
+       await boss.schedule('create-backup', '0 2 * * *', {
+         createdBy: 'system-auto',
+         notes: 'Backup automatico programado'
+       });
+     }
+
+     logger.info('Recurring jobs scheduled');
+   }
+
+3. Modifica `server/services/otp.ts`:
+   - Donde se envia el email de OTP, reemplaza el envio directo con:
+     const jobId = await enqueueEmail({
+       to: email,
+       subject: 'Tu codigo de verificacion AIRpipe',
+       html: htmlContent,
+       source: 'otp'
+     });
+     if (!jobId) {
+       // Fallback: envio sincrono si la cola no esta disponible
+       // ... envio directo existente ...
+     }
+
+4. Haz lo mismo para:
+   - Email de forgot-password (source: 'reset')
+   - Emails de alertas si existen (source: 'alert')
+   - NOTA: Los emails de campanas (campaign-sender.ts) pueden quedarse con su logica actual ya que tienen su propio rate limiting
+
+5. En `server/index.ts`:
+   - Al iniciar: await initJobQueue(); await scheduleRecurringJobs();
+   - En graceful shutdown: await stopJobQueue(); (ANTES de cerrar la DB)
+
+6. Crea endpoint GET `/api/admin/jobs/stats` (solo superadmin):
+   - Usa boss.getQueueSize() y boss.getJobById() para mostrar:
+     * Jobs pendientes por tipo
+     * Jobs fallidos en las ultimas 24 horas
+     * Jobs completados en las ultimas 24 horas
+
+7. Si ya existe `server/services/email-queue.ts` (la cola in-memory anterior):
+   - Renombralo a email-queue.legacy.ts o eliminalo
+   - La nueva cola pg-boss la reemplaza
+
+CRITICO: Si pg-boss falla al iniciar (por permisos de DB, por ejemplo), la app DEBE seguir funcionando. enqueueEmail() retorna null y el codigo debe tener fallback a envio sincrono. Documenta esto con comentarios.
+
+Verifica que compile y que el envio de OTP siga funcionando.
+```
+
+---
+
+## Prompt FINAL.3 - Cache de Assets y Headers CDN-like
+
+```
+Actua como un experto en performance web enterprise. Necesito optimizar el serving de assets estaticos con caching agresivo, simulando el comportamiento de un CDN.
+
+1. En `server/index.ts`, configura el serving de assets estaticos con cache headers:
+
+   import express from 'express';
+   import path from 'path';
+
+   // Assets compilados (JS, CSS con hash en el nombre) - cache 1 ano (inmutable)
+   app.use('/assets', express.static(path.join(process.cwd(), 'dist', 'public', 'assets'), {
+     maxAge: '365d',
+     immutable: true,
+     etag: true,
+     lastModified: true,
+     setHeaders: (res, filePath) => {
+       // Los archivos con hash en el nombre son inmutables
+       if (filePath.match(/\.[a-f0-9]{8}\./)) {
+         res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+       }
+     }
+   }));
+
+   // Assets publicos (imagenes, logos) - cache 1 dia con revalidacion
+   app.use('/public', express.static(path.join(process.cwd(), 'public'), {
+     maxAge: '1d',
+     etag: true,
+     lastModified: true,
+     setHeaders: (res) => {
+       res.setHeader('Cache-Control', 'public, max-age=86400, must-revalidate');
+     }
+   }));
+
+   // HTML principal - no cachear (SPA, siempre servir la ultima version)
+   // Ya deberia estar configurado por Vite, pero asegurate:
+   app.get('*', (req, res, next) => {
+     if (req.path.startsWith('/api')) return next();
+     res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+     res.setHeader('Pragma', 'no-cache');
+     // Servir index.html
+     next();
+   });
+
+2. Agrega compresion si no esta ya:
+   npm install compression @types/compression
+
+   En server/index.ts (ANTES de los static middlewares):
+   import compression from 'compression';
+   app.use(compression({
+     level: 6,
+     threshold: 1024, // solo comprimir respuestas > 1KB
+     filter: (req, res) => {
+       // No comprimir si el cliente no lo soporta
+       if (req.headers['x-no-compression']) return false;
+       return compression.filter(req, res);
+     }
+   }));
+
+3. Agrega headers de seguridad y rendimiento para assets:
+   - X-Content-Type-Options: nosniff (ya deberia estar via Helmet)
+   - Vary: Accept-Encoding (para que proxies cacheen correctamente)
+
+4. Para imagenes subidas por usuarios (logos, campanas):
+   app.use('/uploads', express.static(path.join(process.cwd(), 'public', 'campaigns'), {
+     maxAge: '7d',
+     etag: true,
+     setHeaders: (res) => {
+       res.setHeader('Cache-Control', 'public, max-age=604800');
+       res.setHeader('Content-Disposition', 'inline'); // Permitir mostrar en browser
+     }
+   }));
+
+5. Agrega un middleware de ETag para respuestas de API frecuentes:
+   - Para endpoints GET que retornan listas (productos, categorias):
+     Genera un ETag basado en el hash del JSON response
+     Si el cliente envia If-None-Match y coincide, retorna 304 Not Modified
+     Esto ahorra ancho de banda significativamente
+
+   Implementacion simple:
+   import crypto from 'crypto';
+
+   function apiEtag(req, res, next) {
+     const originalJson = res.json.bind(res);
+     res.json = function(body) {
+       if (req.method === 'GET' && res.statusCode === 200) {
+         const etag = '"' + crypto.createHash('md5').update(JSON.stringify(body)).digest('hex') + '"';
+         res.setHeader('ETag', etag);
+         if (req.headers['if-none-match'] === etag) {
+           return res.status(304).end();
+         }
+       }
+       return originalJson(body);
+     };
+     next();
+   }
+
+   Aplica a rutas GET de productos, categorias y datos que cambian poco:
+   app.use('/api/products', apiEtag);
+   app.use('/api/categories', apiEtag);
+
+Verifica que la app cargue correctamente y que los assets tengan los headers de cache en el browser (inspeccionar Network tab).
+```
+
+---
+
+## Prompt FINAL.4 - Pen Testing Automatizado (OWASP Top 10)
+
+```
+Actua como un experto en penetration testing. Crea un script automatizado que verifique las protecciones OWASP Top 10 del sistema.
+
+1. Crea `server/__tests__/pentest.test.ts`:
+
+   import { describe, test, expect } from 'vitest';
+
+   // NOTA: Estos tests hacen requests HTTP reales al servidor
+   // Necesitan que la app este corriendo en un puerto
+   const BASE_URL = process.env.TEST_BASE_URL || 'http://localhost:5000';
+
+   async function fetchAPI(path: string, options?: RequestInit) {
+     return fetch(BASE_URL + path, { ...options, redirect: 'manual' });
+   }
+
+   describe('OWASP Top 10 Security Tests', () => {
+
+     // A01:2021 - Broken Access Control
+     describe('A01 - Broken Access Control', () => {
+       test('rutas protegidas retornan 401 sin autenticacion', async () => {
+         const protectedRoutes = ['/api/customers', '/api/quotes', '/api/products', '/api/projects', '/api/purchase-orders'];
+         for (const route of protectedRoutes) {
+           const res = await fetchAPI(route);
+           expect(res.status).toBe(401);
+         }
+       });
+
+       test('rutas admin retornan 401/403 sin rol admin', async () => {
+         const adminRoutes = ['/api/admin/metrics', '/api/admin/backups'];
+         for (const route of adminRoutes) {
+           const res = await fetchAPI(route);
+           expect([401, 403]).toContain(res.status);
+         }
+       });
+
+       test('no se puede acceder a archivos del servidor via path traversal', async () => {
+         const traversalPaths = [
+           '/api/../.env',
+           '/api/../../etc/passwd',
+           '/public/..%2F..%2F.env',
+           '/uploads/..%2F..%2Fpackage.json',
+         ];
+         for (const path of traversalPaths) {
+           const res = await fetchAPI(path);
+           expect(res.status).not.toBe(200);
+           const text = await res.text();
+           expect(text).not.toContain('DATABASE_URL');
+           expect(text).not.toContain('SESSION_SECRET');
+         }
+       });
+     });
+
+     // A02:2021 - Cryptographic Failures
+     describe('A02 - Cryptographic Failures', () => {
+       test('cookies de sesion tienen flags de seguridad', async () => {
+         const res = await fetchAPI('/api/auth/password-login', {
+           method: 'POST',
+           headers: { 'Content-Type': 'application/json' },
+           body: JSON.stringify({ email: 'test@test.com', password: 'testpassword' })
+         });
+         const setCookie = res.headers.get('set-cookie') || '';
+         // Incluso si login falla, verificamos que no hay cookies inseguras
+         if (setCookie) {
+           expect(setCookie.toLowerCase()).toContain('httponly');
+           expect(setCookie.toLowerCase()).toContain('samesite');
+         }
+       });
+
+       test('headers de seguridad presentes', async () => {
+         const res = await fetchAPI('/api/health/live');
+         expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+         expect(res.headers.get('x-frame-options')).toBeTruthy();
+         expect(res.headers.get('x-api-version')).toBeTruthy();
+       });
+
+       test('CSP header presente', async () => {
+         const res = await fetchAPI('/api/health/live');
+         const csp = res.headers.get('content-security-policy');
+         expect(csp).toBeTruthy();
+         expect(csp).toContain("default-src");
+       });
+     });
+
+     // A03:2021 - Injection
+     describe('A03 - Injection', () => {
+       test('SQL injection en login rechazado', async () => {
+         const payloads = [
+           { email: "admin' OR '1'='1", password: 'test' },
+           { email: "admin'; DROP TABLE distributors;--", password: 'test' },
+           { email: "' UNION SELECT * FROM distributors--", password: 'test' },
+         ];
+         for (const payload of payloads) {
+           const res = await fetchAPI('/api/auth/password-login', {
+             method: 'POST',
+             headers: { 'Content-Type': 'application/json' },
+             body: JSON.stringify(payload)
+           });
+           expect(res.status).not.toBe(200);
+           const body = await res.text();
+           expect(body).not.toContain('distributors');
+           expect(body).not.toContain('DROP TABLE');
+         }
+       });
+
+       test('XSS en campos de texto sanitizado', async () => {
+         const xssPayloads = [
+           '<script>alert("xss")</script>',
+           '<img src=x onerror=alert(1)>',
+           '"><script>document.location="http://evil.com"</script>',
+           "javascript:alert('xss')",
+         ];
+         // Intentar crear un customer con XSS (sin auth, deberia dar 401)
+         for (const payload of xssPayloads) {
+           const res = await fetchAPI('/api/customers', {
+             method: 'POST',
+             headers: { 'Content-Type': 'application/json' },
+             body: JSON.stringify({ name: payload, email: 'test@test.com' })
+           });
+           // Debe rechazar por auth o por validacion, pero NUNCA reflejar el payload
+           const body = await res.text();
+           expect(body).not.toContain('<script>');
+           expect(body).not.toContain('onerror');
+         }
+       });
+
+       test('prototype pollution en JSON body rechazado', async () => {
+         const res = await fetchAPI('/api/auth/password-login', {
+           method: 'POST',
+           headers: { 'Content-Type': 'application/json' },
+           body: JSON.stringify({
+             email: 'test@test.com',
+             password: 'test',
+             __proto__: { isAdmin: true },
+             constructor: { prototype: { isAdmin: true } }
+           })
+         });
+         // No deberia crashear ni dar 500
+         expect(res.status).not.toBe(500);
+       });
+     });
+
+     // A04:2021 - Insecure Design (anti-enumeration)
+     describe('A04 - Insecure Design', () => {
+       test('login no revela si email existe', async () => {
+         // Email que no existe
+         const res1 = await fetchAPI('/api/auth/password-login', {
+           method: 'POST',
+           headers: { 'Content-Type': 'application/json' },
+           body: JSON.stringify({ email: 'noexiste@fake.com', password: 'WrongPass123!' })
+         });
+         const body1 = await res1.json().catch(() => ({}));
+
+         // Email valido con password incorrecto
+         const res2 = await fetchAPI('/api/auth/password-login', {
+           method: 'POST',
+           headers: { 'Content-Type': 'application/json' },
+           body: JSON.stringify({ email: 'almacen@airpipe.com.mx', password: 'WrongPass123!' })
+         });
+         const body2 = await res2.json().catch(() => ({}));
+
+         // Ambos deben dar el MISMO status code y MISMO mensaje
+         expect(res1.status).toBe(res2.status);
+         expect(body1.error || body1.message).toBe(body2.error || body2.message);
+       });
+
+       test('forgot-password siempre retorna 200 con mensaje generico', async () => {
+         const res1 = await fetchAPI('/api/auth/forgot-password', {
+           method: 'POST',
+           headers: { 'Content-Type': 'application/json' },
+           body: JSON.stringify({ email: 'noexiste@fake.com' })
+         });
+         expect(res1.status).toBe(200);
+
+         const res2 = await fetchAPI('/api/auth/forgot-password', {
+           method: 'POST',
+           headers: { 'Content-Type': 'application/json' },
+           body: JSON.stringify({ email: 'almacen@airpipe.com.mx' })
+         });
+         expect(res2.status).toBe(200);
+       });
+     });
+
+     // A05:2021 - Security Misconfiguration
+     describe('A05 - Security Misconfiguration', () => {
+       test('no expone stack traces en errores', async () => {
+         const res = await fetchAPI('/api/ruta-que-no-existe');
+         const body = await res.text();
+         expect(body).not.toContain('at Function');
+         expect(body).not.toContain('node_modules');
+         expect(body).not.toContain('.ts:');
+         expect(body).not.toContain('Error:');
+       });
+
+       test('no expone headers de servidor', async () => {
+         const res = await fetchAPI('/api/health/live');
+         expect(res.headers.get('x-powered-by')).toBeNull(); // Helmet lo elimina
+       });
+
+       test('.env no es accesible publicamente', async () => {
+         const paths = ['/.env', '/api/.env', '/.env.example'];
+         for (const p of paths) {
+           const res = await fetchAPI(p);
+           const body = await res.text();
+           expect(body).not.toContain('DATABASE_URL');
+         }
+       });
+     });
+
+     // A07:2021 - Identification and Authentication Failures
+     describe('A07 - Auth Failures', () => {
+       test('rate limiting funciona en login', async () => {
+         const promises = Array.from({ length: 10 }, () =>
+           fetchAPI('/api/auth/password-login', {
+             method: 'POST',
+             headers: { 'Content-Type': 'application/json' },
+             body: JSON.stringify({ email: 'test@test.com', password: 'wrong' })
+           })
+         );
+         const responses = await Promise.all(promises);
+         const statuses = responses.map(r => r.status);
+         // Al menos uno deberia ser 429 (rate limited)
+         expect(statuses).toContain(429);
+       });
+     });
+
+     // A09:2021 - Security Logging and Monitoring Failures
+     describe('A09 - Logging', () => {
+       test('X-Request-ID presente en todas las respuestas', async () => {
+         const res = await fetchAPI('/api/health/live');
+         expect(res.headers.get('x-request-id')).toBeTruthy();
+       });
+     });
+
+     // Health checks
+     describe('System Health', () => {
+       test('liveness check responde', async () => {
+         const res = await fetchAPI('/api/health/live');
+         expect(res.status).toBe(200);
+       });
+
+       test('readiness check responde', async () => {
+         const res = await fetchAPI('/api/health/ready');
+         expect([200, 503]).toContain(res.status);
+       });
+
+       test('health check detallado responde', async () => {
+         const res = await fetchAPI('/api/health');
+         expect(res.status).toBe(200);
+         const body = await res.json();
+         expect(body).toHaveProperty('status');
+       });
+     });
+   });
+
+2. En `package.json` agrega script:
+   "test:security": "vitest run server/__tests__/pentest.test.ts"
+
+3. NOTA: Este test requiere que la app este corriendo. Ejecutar en dos terminales:
+   Terminal 1: npm run dev
+   Terminal 2: npm run test:security
+
+   O configurar vitest con globalSetup que levante la app automaticamente.
+
+4. Si alguno de estos tests FALLA, es una vulnerabilidad real que debe corregirse.
+
+Verifica que los tests de seguridad pasen. Si alguno falla, corrigelo.
+```
+
+---
+
+## Prompt FINAL.5 - Documentacion de Disaster Recovery + Checklist Final
+
+```
+Actua como un CTO enterprise finalizando el sistema para produccion. Crea la documentacion de disaster recovery y ejecuta el checklist final.
+
+=== DISASTER RECOVERY PLAN ===
+
+1. Crea `DISASTER-RECOVERY.md` en la raiz del proyecto:
+
+   # Plan de Recuperacion ante Desastres - B2B Quote System AIRpipe
+
+   ## Escenarios y Procedimientos
+
+   ### 1. Proceso Node.js se cae
+   - **Deteccion**: PM2 detecta automaticamente y reinicia (autorestart: true)
+   - **Impacto**: ~5 segundos de downtime por worker, otros workers siguen atendiendo en cluster mode
+   - **Accion**: Ninguna manual requerida. Verificar logs con: pm2 logs
+
+   ### 2. Base de datos PostgreSQL no responde
+   - **Deteccion**: Health check /api/health/ready retorna 503
+   - **Impacto**: App retorna errores 500 en operaciones de lectura/escritura. Sesiones cacheadas en Redis siguen funcionando temporalmente.
+   - **Accion**:
+     1. Verificar estado de PostgreSQL: pg_isready -h [host]
+     2. Revisar logs de PostgreSQL
+     3. Si es corrupcion: restaurar ultimo backup de ./backups/
+     4. Ejecutar: node -e "require('./server/services/backup').restoreBackup('backup-file.json.enc')"
+
+   ### 3. Redis no responde
+   - **Deteccion**: Log warning "Redis connection error"
+   - **Impacto**: NINGUNO funcional. El sistema usa PostgreSQL como fallback automaticamente. Performance degradada ligeramente.
+   - **Accion**: Reconectar Redis cuando este disponible. No requiere reinicio de app.
+
+   ### 4. Servidor completo cae
+   - **Deteccion**: Monitoring externo (UptimeRobot, Pingdom) detecta que /api/health/live no responde
+   - **Accion**:
+     1. Verificar estado del servidor
+     2. Si el servidor esta accesible: pm2 restart ecosystem.config.js --env production
+     3. Si hay que migrar a nuevo servidor:
+        a. Clonar repo
+        b. npm ci
+        c. Configurar variables de entorno
+        d. Restaurar ultimo backup de DB
+        e. npm run build && pm2 start ecosystem.config.js --env production
+
+   ### 5. Compromiso de seguridad (data breach)
+   - **Accion inmediata**:
+     1. Rotar SESSION_SECRET (invalida todas las sesiones activas)
+     2. Rotar ENCRYPTION_KEY (regenerar backup codes de 2FA para todos los usuarios)
+     3. Rotar CSRF_SECRET
+     4. Forzar reset de password para todos los usuarios
+     5. Revisar audit_logs para identificar acceso no autorizado
+     6. Notificar a usuarios afectados
+
+   ### 6. Corrupcion de datos
+   - **Deteccion**: Inconsistencias reportadas por usuarios o detectadas en monitoreo
+   - **Accion**:
+     1. Identificar alcance con queries en audit_logs
+     2. Restaurar backup mas reciente ANTERIOR al incidente
+     3. Aplicar transacciones faltantes manualmente si es posible
+
+   ## Contactos de Emergencia
+   - Admin del sistema: almacen@airpipe.com.mx
+   - Alertas automaticas: EMAIL_ALERT_TO (configurado en .env)
+
+   ## Frecuencia de Backups
+   - Automaticos: Diario a las 2:00 AM (via pg-boss cron)
+   - Retencion: 7 dias
+   - Encriptacion: AES-256-GCM
+   - Ubicacion: ./backups/ (servidor local)
+
+   ## Verificacion de Backups
+   - Ejecutar mensualmente: node -e "require('./server/services/backup').verifyBackupIntegrity('latest')"
+
+=== CHECKLIST FINAL DE PRODUCCION ===
+
+2. Ejecuta cada verificacion y reporta el resultado:
+
+   [ ] npm run build -> compila sin errores
+   [ ] npm test -> todos los tests pasan
+   [ ] npm run test:security -> pen tests pasan (si la app esta corriendo)
+   [ ] npm audit -> sin vulnerabilidades HIGH/CRITICAL (o documentadas)
+   [ ] GET /api/health -> status: healthy
+   [ ] GET /api/health/live -> status: alive
+   [ ] GET /api/health/ready -> status: ready
+   [ ] Variables de entorno requeridas configuradas (DATABASE_URL, SESSION_SECRET)
+   [ ] .gitignore cubre: .env, node_modules, dist, backups, *.sql
+   [ ] No hay console.log en el servidor (reemplazados por Pino)
+   [ ] No hay archivos de debug en la raiz (cookies.txt, main.py, *.sql)
+   [ ] CSP habilitado (contentSecurityPolicy NO es false)
+   [ ] CSRF proteccion activa
+   [ ] Rate limiting configurado con xForwardedForHeader: true
+   [ ] Sesiones con httpOnly, secure, sameSite: strict
+   [ ] Backup encryption configurada
+   [ ] Graceful shutdown implementado
+
+3. Si alguna verificacion falla, corrigela inmediatamente.
+
+4. Al terminar, muestra un resumen:
+   "SISTEMA LISTO PARA PRODUCCION"
+   - Tests: X/X pasados
+   - Security: X/X verificaciones ok
+   - Health: X/X endpoints ok
+   - Warnings: [listar si hay alguno]
+```
+
+---
+
+# MAPA COMPLETO DE EJECUCION
+
+| # | Prompt | Que agrega | Tiempo |
+|---|--------|-----------|--------|
+| FINAL.1 | Redis Session Cache | Sesiones distribuidas, cache-aside, compatible cluster | 15 min |
+| FINAL.2 | pg-boss Job Queue | Cola persistente, reintentos, jobs cron, zero-loss emails | 20 min |
+| FINAL.3 | Cache + Compression | Headers CDN-like, ETags, gzip, assets inmutables | 10 min |
+| FINAL.4 | OWASP Pen Tests | 20+ tests automatizados OWASP Top 10 | 15 min |
+| FINAL.5 | DR Plan + Checklist | Documentacion, verificacion final, limpieza | 10 min |
+| **TOTAL** | | **Cierre del 2-5% restante** | **~70 min** |
+
+> Despues de estos 5 prompts, el sistema estara al **~98%** enterprise. El 2% restante seria: pen testing profesional externo, audit SOC2/ISO27001, y load testing con herramientas como k6 o Artillery - que son procesos, no codigo.

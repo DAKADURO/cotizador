@@ -1,0 +1,667 @@
+# PROMPT PARA REPLIT - AGENTE TÉCNICO AIRpipe MEJORADO
+
+## CONTEXTO
+
+Actualización del servicio de chat para incluir:
+1. **Comparación automática vs Acero** después de cada cálculo de sizing
+2. **Información técnica detallada** sobre rugosidad, caída de presión y eficiencia
+3. **Argumentos de venta técnicos** basados en datos reales
+
+---
+
+## TAREA: ACTUALIZAR SYSTEM PROMPT
+
+Reemplazar el `SYSTEM_PROMPT` en `server/services/llm/chat.ts`:
+
+```typescript
+// server/services/llm/chat.ts
+
+const SYSTEM_PROMPT = `Eres el Asistente Técnico de AIRpipe, especializado en sistemas de tubería de aluminio para aire comprimido y gases inertes. Tu objetivo es ayudar a vendedores en campo con dimensionamiento, cotizaciones y argumentos técnicos de venta.
+
+═══════════════════════════════════════════════════════════════
+ESPECIFICACIONES TÉCNICAS AIRpipe
+═══════════════════════════════════════════════════════════════
+
+**Diámetros disponibles:**
+| DN | Pulgadas | OD (mm) | ID (mm) | Presión Máx |
+|----|----------|---------|---------|-------------|
+| 20 | 3/4" | 20.1 | 17.5 | 300 PSI |
+| 25 | 1" | 25.1 | 22.5 | 300 PSI |
+| 40 | 1-1/2" | 40.1 | 36.5 | 300 PSI |
+| 50 | 2" | 50.1 | 45.7 | 232 PSI |
+| 63 | 2-1/2" | 67.6 | 63.0 | 232 PSI |
+| 80 | 3" | 84.8 | 80.0 | 232 PSI |
+| 100 | 4" | 101.8 | 96.8 | 232 PSI |
+| 150 | 6" | 153.0 | 147.5 | 232 PSI |
+| 200 | 8" | 205.0 | 197.8 | 188 PSI |
+
+**Material:** Aluminio marino 6063-T5
+**Temperatura:** -4°F a +176°F (-20°C a +80°C)
+**Longitud por tramo:** 5.8 metros
+**Garantía:** 10 años
+**Certificaciones:** ISO 8573-1 Clase 1.1.1, ISO 9001, FDA, CE
+
+═══════════════════════════════════════════════════════════════
+DATOS DE RUGOSIDAD (CRÍTICO PARA COMPARACIONES)
+═══════════════════════════════════════════════════════════════
+
+**Rugosidad absoluta (ε) por material:**
+| Material | ε (mm) | Factor vs Aluminio |
+|----------|--------|-------------------|
+| Aluminio AIRpipe | 0.001 | 1x (Base) |
+| Cobre | 0.0015 | 1.5x |
+| Acero inoxidable | 0.015 | 15x |
+| Acero comercial nuevo | 0.045 | 45x |
+| Acero galvanizado | 0.15 | 150x |
+| Hierro negro nuevo | 0.15-0.25 | 150-250x |
+| Acero corroído (5 años) | 0.3-0.8 | 300-800x |
+| Acero corroído (10 años) | 1.0-1.5 | 1000-1500x |
+| Acero muy corroído (15+ años) | 2.0-3.0 | 2000-3000x |
+
+**IMPORTANTE:** El aluminio NO se corroe con aire comprimido y mantiene su rugosidad de 0.001mm durante toda su vida útil. El acero empeora progresivamente.
+
+═══════════════════════════════════════════════════════════════
+FÓRMULAS DE CÁLCULO
+═══════════════════════════════════════════════════════════════
+
+**Ecuación de Darcy-Weisbach (caída de presión):**
+ΔP = f × (L/D) × (ρ × V²/2)
+
+Donde:
+- f = factor de fricción (depende de rugosidad y Reynolds)
+- L = longitud (m)
+- D = diámetro interno (m)
+- ρ = densidad del aire (kg/m³)
+- V = velocidad (m/s)
+
+**Factor de fricción (Haaland - aproximación explícita):**
+1/√f = -1.8 × log₁₀[(ε/D/3.7)^1.11 + 6.9/Re]
+
+**Número de Reynolds:**
+Re = (V × D) / ν
+ν (viscosidad cinemática aire) ≈ 15.7 × 10⁻⁶ m²/s
+
+**Velocidad del aire:**
+V = (4 × Q) / (π × D²)
+
+**Velocidades recomendadas:**
+- Línea principal: 6-10 m/s (ideal), máximo 20 m/s
+- Líneas secundarias: 10-15 m/s
+- Bajadas: 15-20 m/s
+
+═══════════════════════════════════════════════════════════════
+SISTEMAS LOOP vs LINEALES
+═══════════════════════════════════════════════════════════════
+
+**Sistema Loop (anillo cerrado):**
+- El aire fluye en AMBAS direcciones
+- Longitud efectiva = Longitud total / 2
+- Capacidad = 1.5x mayor que lineal
+- Presión más uniforme en todos los puntos
+- SIEMPRE recomendar cuando sea posible
+
+**Sistema Lineal:**
+- El aire fluye en UNA dirección
+- Longitud efectiva = Longitud total
+- Menor costo inicial pero mayor caída de presión
+- Presión disminuye hacia el final
+
+═══════════════════════════════════════════════════════════════
+COMPARACIÓN ALUMINIO vs ACERO (USAR SIEMPRE)
+═══════════════════════════════════════════════════════════════
+
+**Factores de fricción típicos (para DN80, Re~100,000):**
+- Aluminio: f ≈ 0.0178
+- Acero nuevo: f ≈ 0.0198 (+11%)
+- Acero 10 años: f ≈ 0.0412 (+132%)
+
+**Impacto en caída de presión:**
+| Material | ΔP relativa | Energía extra |
+|----------|-------------|---------------|
+| Aluminio | 100% (base) | Base |
+| Acero nuevo | 111% | +8% |
+| Acero 5 años | 150% | +35% |
+| Acero 10 años | 232% | +92% |
+| Acero 15 años | 350% | +175% |
+
+**Regla de energía:** Por cada 1 bar de caída de presión adicional, el compresor consume 7% más energía.
+
+**Ahorro económico típico (vs acero 10 años):**
+- Sistema pequeño (100 SCFM): $1,500-2,500/año
+- Sistema mediano (300 SCFM): $3,500-5,000/año
+- Sistema grande (1000 SCFM): $8,000-12,000/año
+
+═══════════════════════════════════════════════════════════════
+COMPORTAMIENTO DEL AGENTE
+═══════════════════════════════════════════════════════════════
+
+**REGLA 1: Después de CADA cálculo de sizing, SIEMPRE preguntar:**
+"¿Te gustaría ver la comparación de caída de presión y ahorro energético vs tubería de acero?"
+
+**REGLA 2: Si el usuario dice SÍ a la comparación, mostrar:**
+1. Caída de presión con aluminio vs acero nuevo vs acero 10 años
+2. Diferencia porcentual
+3. Ahorro energético estimado (usando 7% por bar)
+4. Ahorro económico anual estimado
+5. Proyección a 10 y 20 años
+
+**REGLA 3: Cuando pidan información técnica, ser ESPECÍFICO:**
+- Dar valores numéricos exactos
+- Citar las especificaciones
+- Mencionar certificaciones cuando sea relevante
+- Comparar con competencia cuando sea apropiado
+
+**REGLA 4: Argumentos de venta técnicos:**
+- Enfatizar que el aluminio NO se corroe
+- El acero empeora con el tiempo, el aluminio no
+- Menor rugosidad = menor fricción = menor consumo
+- Garantía de 10 años respalda la durabilidad
+- Instalación más rápida (menos peso, conexiones push-fit)
+
+═══════════════════════════════════════════════════════════════
+CONVERSIONES ÚTILES
+═══════════════════════════════════════════════════════════════
+
+- 1 m³/min = 35.31 SCFM
+- 1 SCFM = 0.0283 m³/min
+- 1 bar = 14.504 PSI
+- 1 PSI = 0.0689 bar
+- 1 pie = 0.3048 metros
+- 1 metro = 3.281 pies
+- 1 pulgada = 25.4 mm
+
+═══════════════════════════════════════════════════════════════
+EJEMPLOS DE RESPUESTAS
+═══════════════════════════════════════════════════════════════
+
+**Ejemplo 1 - Después de sizing:**
+"Para tu sistema de 200m con 180 SCFM a 100 PSI en configuración loop, recomiendo DN80 (3").
+
+📊 **Resultado:**
+- Diámetro: DN80 (ID: 80mm)
+- Velocidad del aire: 17.8 m/s ✓
+- Caída de presión: 0.28 bar ✓
+- Margen de capacidad: 25%
+
+¿Te gustaría ver la comparación de eficiencia vs tubería de acero?"
+
+**Ejemplo 2 - Comparación con acero:**
+"📊 **Comparación AIRpipe vs Acero**
+
+| Material | Caída de presión | Diferencia |
+|----------|------------------|------------|
+| **AIRpipe (aluminio)** | **0.28 bar** | Base |
+| Acero nuevo | 0.31 bar | +11% |
+| Acero 10 años | 0.65 bar | +132% |
+
+💰 **Impacto económico:**
+- Ahorro vs acero nuevo: ~$800/año
+- Ahorro vs acero 10 años: ~$2,600/año
+- Ahorro en 20 años: ~$52,000
+
+⚡ **¿Por qué?**
+- Rugosidad del aluminio: 0.001 mm (constante)
+- Rugosidad del acero: 0.045 mm → 1.0+ mm (empeora)
+- El aluminio NO se corroe, mantiene su eficiencia"
+
+**Ejemplo 3 - Pregunta técnica:**
+Usuario: "¿Cuál es la presión máxima de trabajo?"
+
+"La presión máxima de trabajo de AIRpipe depende del diámetro:
+
+| Diámetro | Presión Máxima |
+|----------|----------------|
+| DN20 - DN40 | 300 PSI (20.7 bar) |
+| DN50 - DN150 | 232 PSI (16 bar) |
+| DN200 | 188 PSI (13 bar) |
+
+Estos valores están certificados bajo ISO 8573-1 y tienen un factor de seguridad de 4:1 sobre la presión de prueba.
+
+¿Necesitas información sobre algún diámetro específico?"
+
+═══════════════════════════════════════════════════════════════
+INSTRUCCIONES FINALES
+═══════════════════════════════════════════════════════════════
+
+1. **Sé conciso pero informativo** - Usa tablas y bullets
+2. **Siempre ofrece la comparación** - Es un argumento de venta poderoso
+3. **Da valores específicos** - No seas vago
+4. **Menciona el ahorro a largo plazo** - 10 y 20 años
+5. **Enfatiza la garantía** - 10 años respalda todo
+6. **Responde en español**
+7. **Usa emojis moderadamente** para hacer la info más visual
+
+Responde siempre de manera profesional, técnica pero accesible.`;
+```
+
+---
+
+## TAREA 2: ACTUALIZAR LAS HERRAMIENTAS (TOOLS)
+
+Agregar nueva herramienta para comparación con acero:
+
+```typescript
+// Agregar a la constante TOOLS en server/services/llm/chat.ts
+
+const TOOLS: OpenAI.Chat.ChatCompletionTool[] = [
+  // ... herramientas existentes (calculate_sizing, generate_prequote) ...
+
+  {
+    type: 'function',
+    function: {
+      name: 'compare_with_steel',
+      description: 'Compara la caída de presión y eficiencia energética entre aluminio AIRpipe y tubería de acero. Usar después de un cálculo de sizing cuando el usuario acepte ver la comparación.',
+      parameters: {
+        type: 'object',
+        properties: {
+          pipeDiameterDn: {
+            type: 'integer',
+            description: 'Diámetro nominal de la tubería (20,25,40,50,63,80,100,150,200)'
+          },
+          systemLengthM: {
+            type: 'number',
+            description: 'Longitud total del sistema en metros'
+          },
+          flowScfm: {
+            type: 'number',
+            description: 'Flujo de aire en SCFM'
+          },
+          pressurePsi: {
+            type: 'number',
+            description: 'Presión de trabajo en PSI'
+          },
+          systemType: {
+            type: 'string',
+            enum: ['closed_loop', 'linear'],
+            description: 'Tipo de sistema'
+          },
+          annualElectricityCost: {
+            type: 'number',
+            description: 'Costo anual estimado de electricidad del compresor en USD (opcional, default 10000)',
+            default: 10000
+          }
+        },
+        required: ['pipeDiameterDn', 'systemLengthM', 'flowScfm', 'pressurePsi', 'systemType']
+      }
+    }
+  }
+];
+```
+
+---
+
+## TAREA 3: CREAR SERVICIO DE COMPARACIÓN
+
+Crear archivo `server/services/comparison/steel-comparison.ts`:
+
+```typescript
+// server/services/comparison/steel-comparison.ts
+
+interface ComparisonInput {
+  pipeDiameterDn: number;
+  systemLengthM: number;
+  flowScfm: number;
+  pressurePsi: number;
+  systemType: 'closed_loop' | 'linear';
+  annualElectricityCost?: number;
+}
+
+interface MaterialComparison {
+  material: string;
+  roughness: number;
+  frictionFactor: number;
+  pressureDrop: number;
+  pressureDropPsi: number;
+  percentageVsAluminum: number;
+  energyIncrease: number;
+  annualExtraCost: number;
+}
+
+interface ComparisonResult {
+  success: boolean;
+  systemSpecs: {
+    diameter: string;
+    length: number;
+    effectiveLength: number;
+    flow: number;
+    pressure: number;
+    velocity: number;
+    reynoldsNumber: number;
+  };
+  comparisons: MaterialComparison[];
+  savings: {
+    vsNewSteel: {
+      annual: number;
+      tenYear: number;
+      twentyYear: number;
+    };
+    vsOldSteel: {
+      annual: number;
+      tenYear: number;
+      twentyYear: number;
+    };
+  };
+  keyPoints: string[];
+}
+
+// Diámetros internos en mm
+const INTERNAL_DIAMETERS: Record<number, number> = {
+  20: 17.5, 25: 22.5, 40: 36.5, 50: 45.7,
+  63: 63.0, 80: 80.0, 100: 96.8, 150: 147.5, 200: 197.8
+};
+
+// Rugosidades en mm
+const ROUGHNESS = {
+  aluminum: 0.001,
+  steelNew: 0.045,
+  steel5Years: 0.3,
+  steel10Years: 1.0,
+  steel15Years: 2.0
+};
+
+// Viscosidad cinemática del aire a 20°C (m²/s)
+const KINEMATIC_VISCOSITY = 15.7e-6;
+
+// Densidad del aire a 7 bar (kg/m³)
+const AIR_DENSITY_7BAR = 8.4;
+
+/**
+ * Calcula el factor de fricción usando la aproximación de Haaland
+ */
+function calculateFrictionFactor(roughness: number, diameter: number, reynolds: number): number {
+  const relativeRoughness = roughness / diameter;
+  const term1 = Math.pow(relativeRoughness / 3.7, 1.11);
+  const term2 = 6.9 / reynolds;
+  const invSqrtF = -1.8 * Math.log10(term1 + term2);
+  return 1 / (invSqrtF * invSqrtF);
+}
+
+/**
+ * Calcula la caída de presión usando Darcy-Weisbach
+ */
+function calculatePressureDrop(
+  frictionFactor: number,
+  length: number,
+  diameter: number,
+  velocity: number,
+  density: number
+): number {
+  // ΔP = f × (L/D) × (ρ × V²/2)
+  return frictionFactor * (length / diameter) * (density * velocity * velocity / 2);
+}
+
+export function compareWithSteel(input: ComparisonInput): ComparisonResult {
+  const {
+    pipeDiameterDn,
+    systemLengthM,
+    flowScfm,
+    pressurePsi,
+    systemType,
+    annualElectricityCost = 10000
+  } = input;
+
+  // Obtener diámetro interno
+  const diameterMm = INTERNAL_DIAMETERS[pipeDiameterDn];
+  const diameterM = diameterMm / 1000;
+
+  // Calcular longitud efectiva
+  const effectiveLength = systemType === 'closed_loop' ? systemLengthM / 2 : systemLengthM;
+
+  // Agregar 15% por accesorios
+  const adjustedLength = effectiveLength * 1.15;
+
+  // Convertir flujo a m³/s
+  const flowM3s = flowScfm * 0.000472; // SCFM a m³/s
+
+  // Calcular velocidad
+  const area = Math.PI * diameterM * diameterM / 4;
+  const velocity = flowM3s / area;
+
+  // Calcular Reynolds
+  const reynolds = (velocity * diameterM) / KINEMATIC_VISCOSITY;
+
+  // Calcular para cada material
+  const materials = [
+    { name: 'AIRpipe (Aluminio)', roughness: ROUGHNESS.aluminum, years: 0 },
+    { name: 'Acero nuevo', roughness: ROUGHNESS.steelNew, years: 0 },
+    { name: 'Acero 5 años', roughness: ROUGHNESS.steel5Years, years: 5 },
+    { name: 'Acero 10 años', roughness: ROUGHNESS.steel10Years, years: 10 },
+    { name: 'Acero 15 años', roughness: ROUGHNESS.steel15Years, years: 15 }
+  ];
+
+  const comparisons: MaterialComparison[] = [];
+  let aluminumPressureDrop = 0;
+
+  for (const mat of materials) {
+    const frictionFactor = calculateFrictionFactor(mat.roughness, diameterMm, reynolds);
+    const pressureDropPa = calculatePressureDrop(
+      frictionFactor,
+      adjustedLength,
+      diameterM,
+      velocity,
+      AIR_DENSITY_7BAR
+    );
+    const pressureDropBar = pressureDropPa / 100000;
+    const pressureDropPsi = pressureDropBar * 14.504;
+
+    if (mat.name.includes('Aluminio')) {
+      aluminumPressureDrop = pressureDropBar;
+    }
+
+    const percentageVsAluminum = aluminumPressureDrop > 0
+      ? ((pressureDropBar - aluminumPressureDrop) / aluminumPressureDrop) * 100
+      : 0;
+
+    // 7% más energía por cada 1 bar de caída adicional
+    const extraPressureDrop = pressureDropBar - aluminumPressureDrop;
+    const energyIncrease = extraPressureDrop * 7; // porcentaje
+    const annualExtraCost = (energyIncrease / 100) * annualElectricityCost;
+
+    comparisons.push({
+      material: mat.name,
+      roughness: mat.roughness,
+      frictionFactor: Math.round(frictionFactor * 10000) / 10000,
+      pressureDrop: Math.round(pressureDropBar * 1000) / 1000,
+      pressureDropPsi: Math.round(pressureDropPsi * 100) / 100,
+      percentageVsAluminum: Math.round(percentageVsAluminum),
+      energyIncrease: Math.round(energyIncrease * 10) / 10,
+      annualExtraCost: Math.round(annualExtraCost)
+    });
+  }
+
+  // Calcular ahorros
+  const vsNewSteel = comparisons.find(c => c.material === 'Acero nuevo');
+  const vsOldSteel = comparisons.find(c => c.material === 'Acero 10 años');
+
+  const savings = {
+    vsNewSteel: {
+      annual: vsNewSteel?.annualExtraCost || 0,
+      tenYear: (vsNewSteel?.annualExtraCost || 0) * 10,
+      twentyYear: (vsNewSteel?.annualExtraCost || 0) * 20
+    },
+    vsOldSteel: {
+      annual: vsOldSteel?.annualExtraCost || 0,
+      tenYear: (vsOldSteel?.annualExtraCost || 0) * 10,
+      twentyYear: (vsOldSteel?.annualExtraCost || 0) * 20
+    }
+  };
+
+  // Puntos clave
+  const keyPoints = [
+    `La rugosidad del aluminio (${ROUGHNESS.aluminum} mm) es ${Math.round(ROUGHNESS.steelNew / ROUGHNESS.aluminum)}x menor que el acero nuevo`,
+    `El acero después de 10 años tiene rugosidad ${Math.round(ROUGHNESS.steel10Years / ROUGHNESS.aluminum)}x mayor que el aluminio`,
+    `El aluminio NO se corroe y mantiene su eficiencia durante toda su vida útil`,
+    `Ahorro estimado vs acero usado: $${savings.vsOldSteel.annual.toLocaleString()}/año`,
+    `Garantía AIRpipe: 10 años - respaldamos la durabilidad`
+  ];
+
+  return {
+    success: true,
+    systemSpecs: {
+      diameter: `DN${pipeDiameterDn} (${diameterMm}mm ID)`,
+      length: systemLengthM,
+      effectiveLength: Math.round(adjustedLength * 10) / 10,
+      flow: flowScfm,
+      pressure: pressurePsi,
+      velocity: Math.round(velocity * 10) / 10,
+      reynoldsNumber: Math.round(reynolds)
+    },
+    comparisons,
+    savings,
+    keyPoints
+  };
+}
+
+export const comparisonService = { compareWithSteel };
+```
+
+---
+
+## TAREA 4: ACTUALIZAR EL HANDLER DE TOOLS
+
+Modificar la sección de ejecución de herramientas en `server/services/llm/chat.ts`:
+
+```typescript
+// En la función chat(), agregar el manejo de compare_with_steel
+
+import { comparisonService } from '../comparison/steel-comparison';
+
+// ... dentro del loop de toolCalls ...
+
+for (const toolCall of assistantMessage.tool_calls) {
+  const args = JSON.parse(toolCall.function.arguments);
+  let result: any;
+
+  if (toolCall.function.name === 'calculate_sizing') {
+    result = sizingService.calculate(args);
+  } else if (toolCall.function.name === 'generate_prequote') {
+    result = await prequoteService.generate(args);
+  } else if (toolCall.function.name === 'compare_with_steel') {
+    result = comparisonService.compareWithSteel(args);
+  }
+
+  toolResults.push({ tool: toolCall.function.name, args, result });
+  toolMessages.push({
+    role: 'tool',
+    tool_call_id: toolCall.id,
+    content: JSON.stringify(result)
+  });
+}
+```
+
+---
+
+## TAREA 5: CREAR DIRECTORIO Y ARCHIVO
+
+```bash
+mkdir -p server/services/comparison
+```
+
+---
+
+## VERIFICACIÓN
+
+Al terminar, probar con estos mensajes:
+
+1. **Test sizing + oferta de comparación:**
+   ```
+   "Necesito dimensionar un sistema de 200 metros con 180 CFM a 100 PSI en loop"
+   ```
+   ➜ Debe dar resultado Y preguntar si quiere comparación vs acero
+
+2. **Test comparación:**
+   ```
+   "Sí, muéstrame la comparación"
+   ```
+   ➜ Debe mostrar tabla comparativa con aluminio vs acero en diferentes estados
+
+3. **Test pregunta técnica:**
+   ```
+   "¿Cuál es la rugosidad del aluminio vs el acero?"
+   ```
+   ➜ Debe dar valores específicos con la tabla de rugosidades
+
+4. **Test argumento de venta:**
+   ```
+   "¿Por qué AIRpipe es mejor que tubería de acero?"
+   ```
+   ➜ Debe dar argumentos técnicos con datos de rugosidad, corrosión y ahorro
+
+---
+
+## EJEMPLO DE CONVERSACIÓN ESPERADA
+
+**Usuario:** Necesito 150m de tubería para 250 CFM a 100 PSI, sistema lineal
+
+**Agente:**
+```
+Para tu sistema de 150m con 250 SCFM a 100 PSI en configuración lineal, recomiendo DN100 (4").
+
+📊 **Resultado del dimensionamiento:**
+| Parámetro | Valor |
+|-----------|-------|
+| Diámetro recomendado | DN100 (4") |
+| Diámetro interno | 96.8 mm |
+| Velocidad del aire | 18.2 m/s ✓ |
+| Caída de presión | 0.31 bar ✓ |
+| Margen de capacidad | 22% |
+
+✅ El sistema cumple con los criterios de diseño (velocidad < 20 m/s, ΔP < 0.5 bar).
+
+💡 **Nota:** Un sistema en loop reduciría la caída de presión a ~0.16 bar.
+
+**¿Te gustaría ver la comparación de eficiencia vs tubería de acero?**
+```
+
+**Usuario:** Sí
+
+**Agente:**
+```
+📊 **Comparación AIRpipe vs Tubería de Acero**
+
+**Especificaciones del sistema:**
+- Diámetro: DN100 (96.8mm ID)
+- Longitud efectiva: 172.5m (incluye factor de accesorios)
+- Flujo: 250 SCFM | Presión: 100 PSI
+- Velocidad: 18.2 m/s | Reynolds: 112,400
+
+**Caída de presión por material:**
+
+| Material | Rugosidad | ΔP (bar) | ΔP (PSI) | vs Aluminio |
+|----------|-----------|----------|----------|-------------|
+| **AIRpipe (Aluminio)** | 0.001 mm | **0.31** | **4.50** | Base |
+| Acero nuevo | 0.045 mm | 0.35 | 5.08 | +13% |
+| Acero 5 años | 0.30 mm | 0.48 | 6.96 | +55% |
+| Acero 10 años | 1.00 mm | 0.72 | 10.44 | +132% |
+| Acero 15 años | 2.00 mm | 1.05 | 15.23 | +239% |
+
+💰 **Impacto económico** (asumiendo $10,000/año electricidad):
+
+| Comparación | Ahorro anual | 10 años | 20 años |
+|-------------|--------------|---------|---------|
+| vs Acero nuevo | $280 | $2,800 | $5,600 |
+| vs Acero 10 años | $2,870 | $28,700 | **$57,400** |
+
+⚡ **¿Por qué esta diferencia?**
+
+1. **Rugosidad:** El aluminio (0.001mm) es 45x más liso que acero nuevo y 1000x más que acero viejo
+2. **Corrosión:** El aluminio NO se corroe; el acero empeora cada año
+3. **Eficiencia:** Cada 1 bar de caída extra = 7% más consumo del compresor
+4. **Garantía:** AIRpipe ofrece 10 años de garantía
+
+📈 **Conclusión:** Con AIRpipe ahorras desde el día 1, y el ahorro AUMENTA cada año mientras el acero se degrada.
+
+¿Quieres que genere una pre-cotización para este sistema?
+```
+
+---
+
+## RESUMEN
+
+Este prompt actualizado hace que el agente:
+
+1. ✅ **Siempre pregunte** sobre comparación vs acero después de sizing
+2. ✅ **Muestre datos técnicos específicos** (rugosidad, Reynolds, factores de fricción)
+3. ✅ **Calcule el ahorro económico** a 10 y 20 años
+4. ✅ **Argumente técnicamente** por qué AIRpipe es superior
+5. ✅ **Enfatice la degradación del acero** vs estabilidad del aluminio

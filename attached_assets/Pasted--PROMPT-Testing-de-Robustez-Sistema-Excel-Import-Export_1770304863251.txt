@@ -1,0 +1,139 @@
+# PROMPT: Testing de Robustez - Sistema Excel Import/Export
+
+## OBJETIVO
+Verificar que el sistema de importación/exportación Excel sea fail-safe y robusto.
+
+---
+
+## PRUEBAS REQUERIDAS
+
+### 1. PRUEBAS DE EXPORTACIÓN
+```bash
+# Ejecutar y verificar que NO crashee:
+- Exportar categoría con 0 productos (debe dar plantilla vacía)
+- Exportar categoría con 1 producto
+- Exportar categoría con 1000+ productos
+- Exportar con usuario sin permisos (debe dar 403)
+- Exportar categoría inexistente (debe dar 404)
+```
+
+### 2. PRUEBAS DE IMPORTACIÓN - ARCHIVOS INVÁLIDOS
+```bash
+# Subir estos archivos y verificar mensajes de error claros:
+- Archivo .csv (debe rechazar, solo .xlsx)
+- Archivo .xlsx corrupto/vacío
+- Archivo >5MB
+- Archivo con >5000 filas
+- Archivo sin headers
+- Archivo con headers incorrectos
+```
+
+### 3. PRUEBAS DE IMPORTACIÓN - DATOS INVÁLIDOS
+```bash
+# Crear Excel con estos casos y verificar que los detecte:
+- itemCode vacío
+- itemCode duplicado en el mismo Excel
+- itemCode que existe en OTRA categoría (debe bloquear)
+- description > 500 caracteres
+- listPriceUsd negativo
+- listPriceUsd con texto "abc"
+- isActive con valor inválido "maybe"
+```
+
+### 4. PRUEBAS DE CONCURRENCIA
+```bash
+# Simular:
+- Dos usuarios importando a la misma categoría simultáneamente
+- Usuario A exporta mientras Usuario B importa
+- Verificar que las transacciones sean atómicas (rollback si falla)
+```
+
+### 5. PRUEBAS DE ALERTAS DE PRECIO
+```bash
+# Verificar detección correcta:
+- Cambio de $10 → $12 (20%) = alerta
+- Cambio de $10 → $11.99 (19.9%) = sin alerta
+- Cambio de $10 → $5 (-50%) = alerta
+- Precio nuevo (sin precio anterior) = sin alerta
+```
+
+### 6. PRUEBAS DE HISTORIAL
+```bash
+# Verificar:
+- Se registra cada exportación con usuario y timestamp
+- Se registra cada importación exitosa
+- Se registra importación fallida con errores
+- Límite de 50 registros funciona (elimina los más viejos)
+```
+
+---
+
+## CÓDIGO DE PRUEBA AUTOMATIZADA
+
+Crear archivo `server/tests/excel-import-export.test.ts`:
+
+```typescript
+describe('Excel Import/Export System', () => {
+
+  describe('Export', () => {
+    it('returns 403 for non-superadmin users');
+    it('returns empty template for category with no products');
+    it('returns all products for category with products');
+    it('returns 404 for non-existent category');
+    it('logs export action in audit');
+  });
+
+  describe('Import Validation', () => {
+    it('rejects non-xlsx files');
+    it('rejects files > 5MB');
+    it('rejects files > 5000 rows');
+    it('detects missing required fields');
+    it('detects duplicate itemCodes in file');
+    it('detects itemCode conflicts with other categories');
+    it('detects price changes > 20%');
+    it('returns detailed error messages with row numbers');
+  });
+
+  describe('Import Apply', () => {
+    it('creates new products for new itemCodes');
+    it('updates existing products');
+    it('deactivates products not in Excel');
+    it('records price changes in priceHistory');
+    it('rolls back entire transaction on error');
+    it('logs import in bulkImportLogs');
+  });
+
+  describe('Edge Cases', () => {
+    it('handles empty Excel file gracefully');
+    it('handles Excel with only headers');
+    it('handles special characters in description');
+    it('handles unicode in itemCode');
+    it('handles concurrent imports to same category');
+  });
+});
+```
+
+---
+
+## VERIFICACIÓN MANUAL EN UI
+
+1. **Login como superadmin** → ir a Productos → seleccionar categoría
+2. **Verificar botones visibles**: "Descargar Excel" y "Importar Excel"
+3. **Descargar** → abrir Excel → verificar formato correcto
+4. **Modificar Excel** → cambiar un precio +25%
+5. **Importar** → verificar que muestre alerta de precio
+6. **Confirmar** → verificar cambios aplicados
+7. **Ver historial** → verificar registro de la importación
+8. **Login como distribuidor** → verificar botones NO visibles
+
+---
+
+## CHECKLIST FINAL
+
+- [ ] No hay console.error en producción sin manejo
+- [ ] Todos los endpoints tienen try-catch
+- [ ] Mensajes de error son user-friendly (no stack traces)
+- [ ] Transacciones DB son atómicas
+- [ ] Rate limiting en endpoints de import (max 5/minuto)
+- [ ] Validación tanto en frontend como backend
+- [ ] Archivos temporales se eliminan después de procesar

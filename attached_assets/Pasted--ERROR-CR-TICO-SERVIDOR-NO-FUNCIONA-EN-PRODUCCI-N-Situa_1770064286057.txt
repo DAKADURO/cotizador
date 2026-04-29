@@ -1,0 +1,138 @@
+# 🚨 ERROR CRÍTICO: SERVIDOR NO FUNCIONA EN PRODUCCIÓN
+
+## Situación Actual
+
+Al intentar usar la aplicación en producción (https://airpipe.replit.app), **TODOS los endpoints API devuelven "Internal Server Error"**.
+
+## Evidencia del Problema
+
+### Tests realizados:
+
+| Endpoint | Resultado |
+|----------|-----------|
+| `GET /api/health` | ❌ 500 Internal Server Error |
+| `GET /api/ping` | ❌ 500 Internal Server Error |
+| `POST /api/auth/login` | ❌ 500 Internal Server Error |
+| Frontend (HTML/JS) | ✅ Carga correctamente |
+
+### Error en consola del navegador:
+```
+Login failed: SyntaxError: Unexpected token 'I', "Internal S"... is not valid JSON
+```
+
+Esto indica que el servidor responde con texto "Internal Server Error" en lugar de JSON.
+
+---
+
+## Diagnóstico
+
+El frontend carga correctamente, lo que significa:
+- ✅ El build de producción existe
+- ✅ Los archivos estáticos se sirven correctamente
+- ❌ El backend NO está funcionando
+
+Posibles causas:
+
+### 1. Error en la inicialización del servidor
+Revisar si hay errores al importar módulos o inicializar servicios.
+
+### 2. Error de conexión a base de datos
+```typescript
+// server/db.ts - ¿DATABASE_URL está configurada correctamente?
+if (!process.env.DATABASE_URL) {
+  throw new Error("DATABASE_URL environment variable is not set");
+}
+```
+
+### 3. Error en middleware o rutas
+Algún middleware puede estar lanzando una excepción antes de que las rutas se registren.
+
+### 4. El patrón de vite.ts que NO se corrigió
+Si por alguna razón el servidor está usando vite.ts en producción:
+```typescript
+// server/vite.ts línea 34 - PATRÓN PROBLEMÁTICO
+app.use("/{*path}", async (req, res, next) => {
+```
+
+---
+
+## Acción Requerida: REVISAR LOGS DEL SERVIDOR
+
+### Paso 1: Abrir la consola de Replit
+
+Ve a la pestaña "Console" o "Logs" en Replit después del deployment.
+
+### Paso 2: Buscar estos patrones de error
+
+```bash
+# Errores críticos a buscar:
+"UNCAUGHT EXCEPTION"
+"UNHANDLED REJECTION"
+"Cannot find module"
+"DATABASE_URL"
+"Error connecting"
+"SyntaxError"
+"TypeError"
+```
+
+### Paso 3: Reportar el error exacto
+
+Copia las últimas 50 líneas de logs del servidor y compártelas para diagnóstico.
+
+---
+
+## Verificación Rápida
+
+Ejecuta esto en la terminal de Replit:
+
+```bash
+# Verificar que las variables de entorno existen
+echo "DATABASE_URL exists: $([ -n "$DATABASE_URL" ] && echo 'YES' || echo 'NO')"
+echo "AI_INTEGRATIONS_OPENAI_API_KEY exists: $([ -n "$AI_INTEGRATIONS_OPENAI_API_KEY" ] && echo 'YES' || echo 'NO')"
+echo "OPENAI_API_KEY exists: $([ -n "$OPENAI_API_KEY" ] && echo 'YES' || echo 'NO')"
+
+# Verificar que el build existe
+ls -la dist/
+
+# Intentar iniciar el servidor manualmente
+npm run start
+```
+
+---
+
+## Si el problema es DATABASE_URL
+
+```bash
+# En Replit, verificar que la base de datos está provisionada
+# Ve a Tools → Database y verifica que existe
+```
+
+---
+
+## Si el problema es el patrón de vite.ts
+
+Aunque Replit dijo que no podía editarlo, intenta esto:
+
+```bash
+# Verificar el contenido actual
+grep -n "path" server/vite.ts
+
+# Si muestra "/{*path}", ese es el problema
+```
+
+**Solución alternativa:** Crear un archivo que parchee el problema:
+
+```typescript
+// server/vite-patch.ts
+// Importar esto ANTES de vite.ts para evitar el patrón problemático
+```
+
+---
+
+## Responde con:
+
+1. **Los logs del servidor** después del deployment
+2. **El resultado** de los comandos de verificación
+3. **Cualquier error** que veas en la consola de Replit
+
+Con esta información podré identificar la causa exacta del crash.

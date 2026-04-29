@@ -1,0 +1,70 @@
+{
+  "version": "1.0",
+  "sections": [
+    {
+      "id": "pressure-ratings",
+      "title": "Presiones de Trabajo AIRpipe",
+      "content": "Presión máxima de trabajo por diámetro: DN20-DN150: 232 PSI (16 bar). DN200: 188 PSI (13 bar). Vacío: 3.8 pulgadas de mercurio (presión absoluta). Factor de seguridad: 4:1 sobre presión de prueba. Los sistemas AIRpipe están diseñados para operar de manera segura bajo condiciones normales de aire comprimido industrial."
+    },
+    {
+      "id": "torque-values",
+      "title": "Valores de Torque de Apriete",
+      "content": "Torque recomendado para conectores AIRpipe: DN20: 10-12 Nm. DN25: 12-15 Nm. DN40: 18-22 Nm. DN50: 22-26 Nm. DN63: 24-28 Nm. DN80: 25-30 Nm. DN100: 35-40 Nm. DN150: 45-50 Nm. DN200: 55-60 Nm. Usar siempre llave dinamométrica para garantizar el apriete correcto y evitar daños en los sellos."
+    },
+    {
+      "id": "temperature-range",
+      "title": "Rango de Temperatura de Operación",
+      "content": "Temperatura de operación: -4°F a +176°F (-20°C a +80°C). Temperatura de almacenamiento: -40°F a +176°F (-40°C a +80°C). No exponer a temperaturas mayores. Para aplicaciones con vapor o temperaturas extremas, consultar con soporte técnico AIRpipe."
+    },
+    {
+      "id": "material-specs",
+      "title": "Especificaciones del Material",
+      "content": "Material: Aluminio marino extruido 6063-T5 según ASTM B241, EN755-8. Acabado interior: Superficie pulida con rugosidad <0.001mm, garantizando mínima caída de presión. Resistencia a la corrosión: Excelente, no se oxida con aire comprimido. Peso: 60% más ligero que acero equivalente. Reciclable: 100% del material es reciclable."
+    },
+    {
+      "id": "certifications",
+      "title": "Certificaciones y Cumplimientos",
+      "content": "ISO 8573-1 Clase 1.1.1 (máxima pureza de aire comprimido). ISO 9001:2015 Sistema de Gestión de Calidad. ISO 14001:2004 Sistema de Gestión Ambiental. FDA CFR 21, GRAS compliant para industria alimenticia. EU Regulation 1935/2004 para contacto con alimentos. Marcado CE y EN para mercado europeo. PED 2014/68/EU. ASME B31.1 y B31.3. UL94HB y UL94V-2. TUV certificado."
+    },
+    {
+      "id": "warranty",
+      "title": "Garantía AIRpipe",
+      "content": "AIRpipe ofrece garantía de 10 años contra defectos de fabricación en materiales y mano de obra. La garantía cubre todos los componentes del sistema incluyendo tubería, conectores y accesorios. No cubre daños por instalación incorrecta, uso fuera de especificaciones, modificaciones no autorizadas o desgaste normal de sellos. Para hacer válida la garantía, conservar comprobante de compra y seguir las guías de instalación."
+    },
+    {
+      "id": "suitable-fluids",
+      "title": "Fluidos Compatibles",
+      "content": "AIRpipe es compatible con: Aire comprimido (seco, húmedo, lubricado). Vacío. Gases inertes incluyendo Argón, Helio, Nitrógeno, y mezclas de CO2. NO compatible con: Oxígeno puro, gases corrosivos, hidrocarburos líquidos, vapor de agua a alta temperatura."
+    },
+    {
+      "id": "resistance",
+      "title": "Resistencia del Sistema",
+      "content": "Los sistemas AIRpipe son resistentes a: Corrosión (aluminio marino no se oxida). Ambientes agresivos industriales. Choques mecánicos y vibraciones. Variaciones térmicas dentro del rango de operación. Radiación ultravioleta (UV) para instalaciones en exteriores. Arrastre de aceite del compresor (mineral y sintético)."
+    },
+    {
+      "id": "connection-technology",
+      "title": "Tecnología de Conexión",
+      "content": "Sistema de conexión modular con carcasa metálica (metal clamshell). DN20-DN50: Sistema grab ring con contacto superficial, sin reducción del diámetro interior. DN63-DN200: Sistema lug ring con anillo convexo. Todas las conexiones incluyen sellos concéntricos activos patentados que garantizan cero fugas incluso en aplicaciones de alta vibración. La vida útil de los sellos es el doble que la competencia. Las conexiones son reutilizables y no requieren herramientas especiales, soldadura, pegamento, soldadura fuerte o corte de roscas."
+    },
+    {
+      "id": "pipe-dimensions",
+      "title": "Dimensiones de Tubería",
+      "content": "Dimensiones de tubería AIRpipe disponibles: DN20: OD 20.1mm, ID 17.5mm. DN25: OD 25.1mm, ID 22.3mm. DN40: OD 40.3mm, ID 36.1mm. DN50: OD 50.3mm, ID 45.3mm. DN63: OD 63.5mm, ID 57.9mm. DN80: OD 80.0mm, ID 73.6mm. DN100: OD 101.6mm, ID 94.4mm. DN150: OD 152.4mm, ID 143.2mm. DN200: OD 200.0mm, ID 189.0mm. Longitud estándar de tubería: 5.8 metros."
+    },
+    {
+      "id": "iso-8573-details",
+      "title": "Cumplimiento ISO 8573-1 Clase 1.1.1",
+      "content": "AIRpipe cumple con ISO 8573-1:2010 Clase 1.1.1, el estándar más exigente de pureza de aire comprimido. Clase 1 Partículas: máximo 20,000 partículas/m³ en rango 0.1-0.5 µm, máximo 400 en rango 0.5-1 µm, máximo 10 en rango 1-5 µm. Clase 1 Agua: punto de rocío a presión ≤-70°C, sin agua líquida permitida. Clase 1 Aceite: máximo 0.01 mg/m³ de aceite total (aerosol, líquido y vapor). Certificado por Rocket Air Labs con muestras tomadas en instalaciones de AIRpipe USA."
+    },
+    {
+      "id": "fda-compliance",
+      "title": "Cumplimiento FDA para Industria Alimenticia",
+      "content": "AIRpipe cumple con FDA CFR 21 y regulaciones GRAS (Generally Recognized As Safe). Los sellos NBR, EPDM y FKM cumplen con FDA 21 CFR 177.2600 para artículos de caucho de uso repetido. El recubrimiento de aluminio cumple con FDA 21 CFR 175.300 para recubrimientos en contacto con alimentos. Cumple también con EU Regulation 1935/2004 para materiales en contacto con alimentos en Europa. Pruebas realizadas por TÜV Rheinland incluyendo migración global, liberación de metales y examen sensorial."
+    },
+    {
+      "id": "installation-basics",
+      "title": "Guía Básica de Instalación",
+      "content": "Pasos básicos para instalación AIRpipe: 1) Planificar el layout del sistema considerando puntos de uso y expansión futura. 2) Cortar tubería con sierra o cortador de tubos, asegurando corte perpendicular. 3) Desbarbar los extremos con herramienta desbarbadora. 4) Insertar tubería en el conector hasta el tope. 5) Apretar tornillos del conector con llave dinamométrica al torque especificado. 6) Verificar que no haya fugas con detector o agua jabonosa. No se requiere soldadura, pegamento ni herramientas especiales."
+    }
+  ]
+}

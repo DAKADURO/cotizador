@@ -1,0 +1,306 @@
+Prompts de Refuerzo - Brechas Detectadas
+## Completar lo que quedo parcial o pendiente
+
+> Estos prompts estan ordenados por prioridad. Ejecutalos en Replit uno por uno.
+
+---
+
+## PRIORIDAD 1: Aplicar Transacciones a Operaciones Criticas
+
+```
+Actua como un experto en bases de datos con Drizzle ORM. Ya existe el archivo `server/utils/transaction.ts` con la utilidad `withTransaction()`. El problema es que NO se aplico a ninguna operacion critica. Necesito que la apliques ahora.
+
+BUSCA estos endpoints y envuelvelos en transacciones:
+
+1. CREACION DE COTIZACION CON ITEMS:
+   - Busca el endpoint POST que crea quotes (probablemente en server/routes.ts o server/routes/quotes.ts)
+   - La insercion del quote + todos sus quoteItems DEBE estar dentro de withTransaction()
+   - Si falla la insercion de cualquier item, se revierte TODO incluyendo el quote
+   - Patron:
+     const result = await withTransaction('create-quote', async (tx) => {
+       const [quote] = await tx.insert(quotes).values({...}).returning();
+       const items = await Promise.all(itemsData.map(item =>
+         tx.insert(quoteItems).values({ ...item, quoteId: quote.id }).returning()
+       ));
+       return { quote, items: items.flat() };
+     });
+
+2. CREACION DE ORDEN DE COMPRA CON ITEMS:
+   - Busca el endpoint POST que crea purchaseOrders
+   - Mismo patron: purchaseOrder + purchaseOrderItems en transaccion
+
+3. ENABLE 2FA:
+   - Busca donde se actualiza twoFactorSecret + twoFactorEnabled + twoFactorBackupCodes
+   - Envuelve en transaccion para que sea atomico
+
+4. DISABLE 2FA:
+   - Busca donde se pone twoFactorEnabled = false y se limpian secrets/codes
+   - Envuelve en transaccion
+
+5. REGENERAR BACKUP CODES:
+   - Busca donde se regeneran twoFactorBackupCodes
+   - Envuelve en transaccion
+
+EN CASO DE ERROR de transaccion, retorna:
+res.status(500).json({ error: "Error al procesar la operacion. Ningun cambio fue aplicado.", code: "TRANSACTION_FAILED" });
+
+IMPORTANTE: No cambies la logica de negocio ni lo que se inserta. Solo envuelve las operaciones existentes en withTransaction(). Las respuestas exitosas deben ser identicas a las actuales.
+```
+
+---
+
+## PRIORIDAD 2: Conectar Schemas Zod a las Rutas
+
+```
+Actua como un experto en validacion de datos. Ya existe `server/middleware/validate.ts` con la funcion validate() y posiblemente schemas en server/validators/. El problema es que los schemas NO estan conectados a las rutas. Necesito que los apliques.
+
+1. Primero verifica que existan estos archivos y si no, crealos:
+   - server/validators/auth.ts
+   - server/validators/customers.ts
+   - server/validators/quotes.ts
+   - server/validators/products.ts
+
+2. Si los schemas ya existen, revisalos. Si no, crea los siguientes:
+
+   auth.ts:
+   - loginSchema: { email: z.string().email().max(255).trim().toLowerCase(), password: z.string().min(1).max(128) }
+   - registerSchema: { email, password (min 8, max 128, 1 mayuscula, 1 numero), name (min 2, max 100), phone (max 20, optional) }
+   - forgotPasswordSchema: { email: z.string().email().max(255).trim().toLowerCase() }
+
+   customers.ts:
+   - createCustomerSchema: { name (min 1, max 200), email (email, max 255, optional), phone (max 20, optional), company (max 200, optional) }
+   - updateCustomerSchema: createCustomerSchema.partial()
+
+   quotes.ts:
+   - createQuoteSchema: { customerId (int, positive), items (array min 1 max 100, each: productId int positive, quantity positive max 999999), notes (max 2000, optional) }
+
+   products.ts:
+   - createProductSchema: { sku (max 50), name (min 1, max 200), description (max 2000, optional), listPriceUsd (positive, optional) }
+   - updateProductSchema: createProductSchema.partial()
+
+3. AHORA APLICALOS a las rutas. Busca cada endpoint POST y PATCH y agrega validate(schema) como middleware:
+
+   En auth routes (server/routes/auth.ts o donde esten):
+   - POST /api/auth/login -> validate(loginSchema)
+   - POST /api/auth/register -> validate(registerSchema)
+   - POST /api/auth/forgot-password -> validate(forgotPasswordSchema)
+
+   En customer routes:
+   - POST /api/customers -> validate(createCustomerSchema)
+   - PATCH /api/customers/:id -> validate(updateCustomerSchema)
+
+   En quote routes:
+   - POST /api/quotes -> validate(createQuoteSchema)
+
+   En product routes:
+   - POST /api/products -> validate(createProductSchema)
+   - PATCH /api/products/:id -> validate(updateProductSchema)
+
+   Ejemplo de como se ve en la ruta:
+   router.post('/api/customers', authMiddleware, validate(createCustomerSchema), async (req, res) => { ... })
+
+4. Verifica que la app compile y que crear un cliente, una cotizacion y un producto siga funcionando.
+
+IMPORTANTE: Si un campo actual del frontend envia datos que el schema rechazaria, AJUSTA el schema para ser compatible. La prioridad es no romper funcionalidad existente.
+```
+
+---
+
+## PRIORIDAD 3: Verificar y Completar CSP
+
+```
+Actua como un experto en seguridad web. Necesito verificar que Content Security Policy esta REALMENTE habilitado y no desactivado.
+
+1. Abre `server/index.ts` y busca la configuracion de Helmet
+2. Verifica que NO exista `contentSecurityPolicy: false`
+3. Si CSP esta deshabilitado, habilitalo con estas directivas:
+
+   app.use(helmet({
+     contentSecurityPolicy: {
+       directives: {
+         defaultSrc: ["'self'"],
+         scriptSrc: ["'self'", "'unsafe-inline'", "'unsafe-eval'"],
+         styleSrc: ["'self'", "'unsafe-inline'", "https://fonts.googleapis.com"],
+         imgSrc: ["'self'", "data:", "blob:", "https://res.cloudinary.com", "https://*.cloudinary.com"],
+         fontSrc: ["'self'", "https://fonts.gstatic.com", "data:"],
+         connectSrc: ["'self'"],
+         frameSrc: ["'none'"],
+         objectSrc: ["'none'"],
+         baseUri: ["'self'"],
+         formAction: ["'self'"]
+       }
+     },
+     crossOriginEmbedderPolicy: false,
+     crossOriginResourcePolicy: { policy: "cross-origin" }
+   }));
+
+4. Si CSP ya esta habilitado, verifica que las directivas incluyan al menos las de arriba.
+5. Prueba que el frontend cargue correctamente. Si hay errores de CSP en la consola del navegador, agrega la fuente necesaria a la directiva correspondiente (NO desactives CSP).
+
+Nota: 'unsafe-inline' y 'unsafe-eval' son necesarios temporalmente para React en modo desarrollo. En produccion se pueden remover usando nonces.
+```
+
+---
+
+## PRIORIDAD 4: Completar Modularizacion de routes.ts
+
+```
+Actua como un arquitecto de software enterprise. El archivo server/routes.ts todavia tiene ~1963 lineas. Ya se extrajeron auth y calendar. Necesito extraer los dominios restantes.
+
+Extrae estos bloques en orden (uno por uno, verificando compilacion entre cada uno):
+
+1. CUSTOMERS -> server/routes/customers.ts
+   - Busca en routes.ts todos los endpoints que contengan /api/customers
+   - Extraelos a un Router de Express
+   - Monta el router en el archivo principal
+
+2. PRODUCTS -> server/routes/products.ts (si no existe ya)
+   - Busca todos los endpoints /api/products y /api/categories (si categories no tiene su propio archivo)
+   - Extraelos
+
+3. QUOTES -> server/routes/quotes.ts
+   - Busca todos los endpoints /api/quotes
+   - Incluye la generacion de PDF si esta en routes.ts
+
+4. ORDERS -> server/routes/orders.ts
+   - Busca todos los endpoints /api/purchase-orders
+   - Extraelos
+
+5. PROJECTS -> server/routes/projects.ts
+   - Busca todos los endpoints /api/projects
+   - Incluye project-updates
+
+6. ADMIN -> server/routes/admin.ts
+   - Busca endpoints de /api/admin/ (backups, analytics, user management)
+   - Extraelos
+
+PARA CADA EXTRACCION:
+- Crea un archivo Router con todas las dependencias necesarias
+- Monta el router en routes.ts o index.ts
+- NO cambies ninguna URL
+- Importa authMiddleware y otros middlewares necesarios en cada router
+- Verifica que compile antes de pasar al siguiente
+
+OBJETIVO: routes.ts debe quedar con menos de 100 lineas, solo importando y montando routers.
+```
+
+---
+
+## PRIORIDAD 5: Aplicar Logging Pino al Resto del Servidor
+
+```
+Actua como un experto en observabilidad. Ya existe `server/utils/logger.ts` con Pino configurado. Pero la mayoria del codigo sigue usando console.log. Necesito que reemplaces los console.log/error/warn restantes.
+
+1. Busca en TODOS los archivos de server/ los usos de console.log, console.error y console.warn:
+   grep -rn "console\.\(log\|error\|warn\)" server/ --include="*.ts" | grep -v node_modules | grep -v __tests__
+
+2. Para CADA archivo encontrado, importa el logger apropiado y reemplaza:
+   - console.log -> logger.info
+   - console.error -> logger.error (incluye { err: error } como primer argumento)
+   - console.warn -> logger.warn
+
+3. Para archivos en server/services/:
+   import logger from '../utils/logger';
+   O usa un logger con contexto:
+   const log = logger.child({ module: 'nombre-servicio' });
+
+4. Para archivos en server/routes/:
+   import logger from '../utils/logger';
+   const log = logger.child({ module: 'nombre-ruta' });
+
+5. NUNCA logees:
+   - Passwords, tokens, OTP codes, API keys (Pino redact ya los filtra, pero no los escribas explicitamente)
+   - req.body completo en rutas de auth
+   - Datos personales sin ofuscar
+
+6. Verifica que la app compile y arranque correctamente despues de los cambios.
+
+NOTA: No necesitas reemplazar console.log en archivos de test (__tests__/) ni en scripts de deployment.
+```
+
+---
+
+## PRIORIDAD 6: Health Checks Separados
+
+```
+Actua como un experto en infraestructura. Necesito endpoints de health check separados para Kubernetes/Docker/PM2.
+
+1. Verifica si existen estos endpoints. Si no, crealos:
+
+   GET /api/health/live (liveness probe):
+   - SIN autenticacion
+   - Retorna 200: { status: "alive", timestamp: new Date().toISOString() }
+   - NO verifica nada mas. Si el proceso responde, esta vivo.
+
+   GET /api/health/ready (readiness probe):
+   - SIN autenticacion
+   - Verifica:
+     a) Database responde (SELECT 1 con timeout de 3 segundos)
+     b) Variables de entorno criticas presentes (DATABASE_URL, SESSION_SECRET)
+   - Retorna 200 si todo ok, 503 si algo falla:
+     { status: "ready" | "not_ready", checks: { database: "ok" | "error", config: "ok" | "missing_vars" } }
+
+2. Asegurate de que estos endpoints NO pasen por authMiddleware.
+
+3. Si ya existe GET /api/health, dejalo como esta (es el health check detallado para monitoreo).
+
+Verifica que los 3 endpoints respondan correctamente.
+```
+
+---
+
+## PRIORIDAD 7: Verificar Encryption de 2FA con Datos Existentes
+
+```
+Actua como un experto en migracion de datos y criptografia. En la Fase 1.4 se implemento encriptacion AES-256-GCM para los campos twoFactorSecret y twoFactorBackupCodes en la tabla distributors.
+
+El PROBLEMA es que los datos existentes en la base de datos pueden estar en texto plano (no encriptados), y el codigo nuevo intenta desencriptarlos, lo que causaria errores.
+
+1. Revisa `server/services/twoFactor.ts` y busca las funciones que leen twoFactorSecret y twoFactorBackupCodes de la DB
+
+2. Agrega manejo graceful para datos legacy (no encriptados):
+   - Cuando se lea twoFactorSecret de la DB:
+     try {
+       const decrypted = decrypt(storedSecret);
+       // Usar decrypted
+     } catch {
+       // Dato legacy en texto plano, usar directamente
+       // Opcionalmente re-encriptar y guardar
+       const reEncrypted = encrypt(storedSecret);
+       await db.update(distributors).set({ twoFactorSecret: reEncrypted }).where(eq(distributors.id, userId));
+       // Usar storedSecret original
+     }
+
+   - Mismo patron para twoFactorBackupCodes:
+     Si JSON.parse funciona directamente, es dato legacy
+     Si falla JSON.parse, intentar decrypt() primero
+
+3. Crea una funcion de migracion en `server/utils/migrate-encryption.ts`:
+   - Que lea todos los distributors con twoFactorEnabled = true
+   - Para cada uno, si twoFactorSecret no esta encriptado, encriptalo y guardalo
+   - Logea cuantos registros se migraron
+   - Esta funcion debe poder ejecutarse manualmente: npx tsx server/utils/migrate-encryption.ts
+
+4. Verifica que:
+   - Login con 2FA funcione para usuarios existentes (datos legacy)
+   - Habilitar 2FA para nuevos usuarios funcione (datos encriptados)
+   - Backup codes funcionen tanto legacy como encriptados
+
+IMPORTANTE: NO rompas el 2FA de usuarios existentes. La compatibilidad hacia atras es critica.
+```
+
+---
+
+## Orden de Ejecucion Recomendado
+
+| # | Prompt | Riesgo si se omite | Tiempo estimado |
+|---|--------|-------------------|-----------------|
+| 1 | Transacciones DB | Corrupcion de datos en cotizaciones/ordenes | 10 min |
+| 2 | Conectar Zod a rutas | Inyeccion de datos malformados | 15 min |
+| 3 | Verificar CSP | XSS si esta deshabilitado | 5 min |
+| 4 | Modularizar routes.ts | Deuda tecnica, mantenibilidad | 20 min |
+| 5 | Logging Pino completo | Sin visibilidad en produccion | 15 min |
+| 6 | Health checks separados | No detectar caidas en produccion | 5 min |
+| 7 | Encryption 2FA legacy | Error 500 para usuarios existentes con 2FA | 10 min |
+
+Total estimado: ~80 minutos en Replit

@@ -1,0 +1,50 @@
+modules = ["nodejs-20", "web", "python-3.11", "postgresql-16"]
+run = "npm run dev"
+hidden = [".config", ".git", "generated-icon.png", "node_modules", "dist"]
+
+[nix]
+channel = "stable-24_05"
+packages = ["psmisc"]
+
+[env]
+PORT = "5000"
+
+[deployment]
+deploymentTarget = "autoscale"
+run = ["node", "./dist/index.cjs"]
+build = ["npm", "run", "build"]
+
+[workflows]
+runButton = "Project"
+
+[[workflows.workflow]]
+name = "Project"
+mode = "parallel"
+author = "agent"
+
+[[workflows.workflow.tasks]]
+task = "workflow.run"
+args = "Start application"
+
+[[workflows.workflow]]
+name = "Start application"
+author = "agent"
+
+[[workflows.workflow.tasks]]
+task = "shell.exec"
+args = "npm run dev"
+waitForPort = 5000
+
+[agent]
+integrations = ["resend:1.0.0", "javascript_openai_ai_integrations:2.0.0"]
+
+[[ports]]
+localPort = 5000
+externalPort = 80
+
+[userenv]
+
+[userenv.shared]
+CSRF_SECRET = "25d8acdd6661411b82c5e1d1ba326aa241b520c42f34d97068ef18c7ee225b30"
+ENCRYPTION_KEY = "d3a8d2745125058c30e2208d4aa24187a81c987f3fd97575283981cb4ce07522"
+REDIS_URL = "redis://default:Abs8AAIncDIyMGZjOWI4M2U1MmE0MDAzOWJlZTYwMGIyNjQwOWE3MXAyNDc5MzI@evolving-zebra-47932.upstash.io:6379"

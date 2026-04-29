@@ -1,0 +1,90 @@
+ERROR ESPECÍFICO: "update or delete on table 'distributors' violates foreign key constraint 'quotes_distributor_id_distributors_id_fk' on table 'quotes'"
+
+El problema está en el método deleteDistributor que NO está eliminando las cotizaciones del usuario antes de eliminarlo.
+
+Busca la función deleteDistributor en server/storage.ts o donde esté definida y REEMPLÁZALA completamente con esto:
+
+async deleteDistributor(id: string): Promise<void> {
+  await db.transaction(async (tx) => {
+    // 1. Obtener todas las cotizaciones del usuario
+    const userQuotes = await tx.select({ id: quotes.id }).from(quotes).where(eq(quotes.distributorId, id));
+    
+    // 2. Eliminar items de cada cotización
+    for (const quote of userQuotes) {
+      await tx.delete(quoteItems).where(eq(quoteItems.quoteId, quote.id));
+    }
+    
+    // 3. Eliminar las cotizaciones
+    await tx.delete(quotes).where(eq(quotes.distributorId, id));
+    
+    // 4. Obtener y eliminar órdenes de compra
+    const userOrders = await tx.select({ id: purchaseOrders.id }).from(purchaseOrders).where(eq(purchaseOrders.distributorId, id));
+    for (const order of userOrders) {
+      await tx.delete(purchaseOrderItems).where(eq(purchaseOrderItems.purchaseOrderId, order.id));
+    }
+    await tx.delete(purchaseOrders).where(eq(purchaseOrders.distributorId, id));
+    
+    // 5. Obtener y eliminar proyectos
+    const userProjects = await tx.select({ id: projects.id }).from(projects).where(eq(projects.distributorId, id));
+    for (const project of userProjects) {
+      await tx.delete(projectUpdates).where(eq(projectUpdates.projectId, project.id));
+    }
+    await tx.delete(projects).where(eq(projects.distributorId, id));
+    
+    // 6. Eliminar clientes
+    await tx.delete(customers).where(eq(customers.distributorId, id));
+    
+    // 7. Eliminar sesiones
+    await tx.delete(sessions).where(eq(sessions.distributorId, id));
+    
+    // 8. Eliminar códigos de verificación
+    await tx.delete(verificationCodes).where(eq(verificationCodes.distributorId, id));
+    
+    // 9. Eliminar notificaciones (si existe userId)
+    try {
+      await tx.delete(notifications).where(eq(notifications.userId, id));
+    } catch (e) {}
+    
+    // 10. Eliminar audit logs
+    try {
+      await tx.delete(auditLogs).where(eq(auditLogs.userId, id));
+    } catch (e) {}
+    
+    // 11. Eliminar rebate records
+    try {
+      await tx.delete(rebateRecords).where(eq(rebateRecords.distributorId, id));
+    } catch (e) {}
+    
+    // 12. Eliminar backups
+    try {
+      await tx.delete(backups).where(eq(backups.createdBy, id));
+    } catch (e) {}
+    
+    // 13. Eliminar price history
+    try {
+      await tx.delete(priceHistory).where(eq(priceHistory.changedBy, id));
+    } catch (e) {}
+    
+    // 14. Eliminar import batches
+    try {
+      await tx.delete(importBatches).where(eq(importBatches.uploadedBy, id));
+    } catch (e) {}
+    
+    // 15. Eliminar chat conversations y messages
+    try {
+      const convs = await tx.select({ id: chatConversations.id }).from(chatConversations).where(eq(chatConversations.userId, id));
+      for (const conv of convs) {
+        await tx.delete(chatMessages).where(eq(chatMessages.conversationId, conv.id));
+      }
+      await tx.delete(chatConversations).where(eq(chatConversations.userId, id));
+    } catch (e) {}
+
+    // 16. FINALMENTE eliminar el distribuidor
+    await tx.delete(distributors).where(eq(distributors.id, id));
+  });
+}
+
+IMPORTANTE: Asegúrate de importar TODAS las tablas necesarias del schema al inicio del archivo:
+import { distributors, quotes, quoteItems, purchaseOrders, purchaseOrderItems, projects, projectUpdates, customers, sessions, verificationCodes, notifications, auditLogs, rebateRecords, backups, priceHistory, importBatches, chatConversations, chatMessages } from "@shared/schema";
+
+Busca el archivo donde está deleteDistributor y actualízalo.

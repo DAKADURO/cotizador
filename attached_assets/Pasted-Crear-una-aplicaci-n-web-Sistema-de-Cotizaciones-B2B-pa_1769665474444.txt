@@ -1,0 +1,428 @@
+Crear una aplicación web **Sistema de Cotizaciones B2B para AIRpipe** - una empresa que vende sistemas de tubería de aluminio para aire comprimido.
+
+**Propósito**: Los distribuidores de AIRpipe usarán esta app para:
+1. Generar cotizaciones PDF profesionales para sus clientes finales (B2C)
+2. Crear órdenes de compra para AIRpipe (B2B)
+3. Gestionar su cartera de clientes
+4. Controlar sus márgenes de ganancia
+
+---
+
+## Stack Tecnológico Requerido
+
+- **Frontend**: React + TypeScript + Tailwind CSS
+- **Backend**: Node.js con Express
+- **Base de Datos**: PostgreSQL (usar Replit Database o Neon)
+- **Autenticación**: Magic Link por email (usar Resend o SendGrid)
+- **Generación PDF**: @react-pdf/renderer o jsPDF
+- **ORM**: Prisma
+
+---
+
+## Estructura de Base de Datos
+
+### Tabla: `distributors` (Distribuidores)
+```sql
+id: UUID PRIMARY KEY
+email: VARCHAR(255) UNIQUE NOT NULL
+company_name: VARCHAR(255) NOT NULL
+contact_name: VARCHAR(255)
+phone: VARCHAR(50)
+address: TEXT
+city: VARCHAR(100)
+state: VARCHAR(100)
+country: VARCHAR(100) DEFAULT 'México'
+is_active: BOOLEAN DEFAULT true
+created_at: TIMESTAMP DEFAULT NOW()
+```
+
+### Tabla: `customers` (Clientes de cada distribuidor)
+```sql
+id: UUID PRIMARY KEY
+distributor_id: UUID REFERENCES distributors(id)
+company_name: VARCHAR(255) NOT NULL
+contact_name: VARCHAR(255)
+email: VARCHAR(255)
+phone: VARCHAR(50)
+address: TEXT
+city: VARCHAR(100)
+state: VARCHAR(100)
+rfc: VARCHAR(20)
+created_at: TIMESTAMP DEFAULT NOW()
+```
+
+### Tabla: `products` (Catálogo de productos AIRpipe)
+```sql
+id: UUID PRIMARY KEY
+item_code: VARCHAR(20) UNIQUE NOT NULL -- Ej: "A921", "9812"
+description: VARCHAR(500) NOT NULL
+category: VARCHAR(100) NOT NULL
+nominal_diameter_inches: VARCHAR(20) -- Ej: "8\"", "6\""
+nominal_diameter_mm: INTEGER -- Ej: 200, 150
+list_price_usd: DECIMAL(10,2) NOT NULL
+is_active: BOOLEAN DEFAULT true
+```
+
+### Tabla: `quotes` (Cotizaciones)
+```sql
+id: UUID PRIMARY KEY
+quote_number: VARCHAR(20) UNIQUE NOT NULL -- Auto-generado: "COT-2026-00001"
+distributor_id: UUID REFERENCES distributors(id)
+customer_id: UUID REFERENCES customers(id)
+customer_name: VARCHAR(255) -- Para cotizaciones sin cliente guardado
+customer_email: VARCHAR(255)
+customer_phone: VARCHAR(50)
+subtotal_usd: DECIMAL(12,2)
+discount_percent: DECIMAL(5,2) DEFAULT 0
+discount_amount_usd: DECIMAL(12,2) DEFAULT 0
+total_usd: DECIMAL(12,2)
+notes: TEXT
+valid_until: DATE -- Fecha actual + 30 días
+status: ENUM('draft', 'sent', 'accepted', 'expired') DEFAULT 'draft'
+created_at: TIMESTAMP DEFAULT NOW()
+```
+
+### Tabla: `quote_items` (Líneas de cotización)
+```sql
+id: UUID PRIMARY KEY
+quote_id: UUID REFERENCES quotes(id) ON DELETE CASCADE
+product_id: UUID REFERENCES products(id)
+item_code: VARCHAR(20)
+description: VARCHAR(500)
+quantity: INTEGER NOT NULL
+list_price_usd: DECIMAL(10,2) -- Precio de lista al momento
+cost_price_usd: DECIMAL(10,2) -- Costo distribuidor (50% de lista)
+sale_price_usd: DECIMAL(10,2) -- Precio de venta al cliente
+margin_percent: DECIMAL(5,2) -- Margen aplicado
+line_total_usd: DECIMAL(12,2)
+```
+
+### Tabla: `purchase_orders` (Órdenes de compra a AIRpipe)
+```sql
+id: UUID PRIMARY KEY
+order_number: VARCHAR(20) UNIQUE NOT NULL -- "PO-2026-00001"
+distributor_id: UUID REFERENCES distributors(id)
+subtotal_usd: DECIMAL(12,2)
+total_usd: DECIMAL(12,2) -- Al 50% de precio lista
+notes: TEXT
+status: ENUM('pending', 'sent', 'confirmed', 'shipped', 'delivered') DEFAULT 'pending'
+created_at: TIMESTAMP DEFAULT NOW()
+```
+
+### Tabla: `purchase_order_items`
+```sql
+id: UUID PRIMARY KEY
+purchase_order_id: UUID REFERENCES purchase_orders(id) ON DELETE CASCADE
+product_id: UUID REFERENCES products(id)
+item_code: VARCHAR(20)
+description: VARCHAR(500)
+quantity: INTEGER NOT NULL
+list_price_usd: DECIMAL(10,2)
+cost_price_usd: DECIMAL(10,2) -- 50% de lista
+line_total_usd: DECIMAL(12,2)
+```
+
+### Tabla: `magic_links` (Para autenticación)
+```sql
+id: UUID PRIMARY KEY
+email: VARCHAR(255) NOT NULL
+token: VARCHAR(255) UNIQUE NOT NULL
+expires_at: TIMESTAMP NOT NULL
+used: BOOLEAN DEFAULT false
+created_at: TIMESTAMP DEFAULT NOW()
+```
+
+---
+
+## Lógica de Precios (MUY IMPORTANTE)
+
+### Estructura de Precios
+1. **Precio de Lista**: El precio en el catálogo (columna `list_price_usd`)
+2. **Costo Distribuidor**: 50% del precio de lista (el distribuidor compra a AIRpipe a este precio)
+3. **Precio de Venta**: Lo que el distribuidor cobra a su cliente final
+
+### Reglas de Margen
+- El distribuidor puede aplicar un margen entre **10% y 100%** sobre su costo
+- **Margen mínimo**: 10% (Precio mínimo venta = Costo × 1.10)
+- **Margen máximo**: 100% (Precio máximo venta = Costo × 2.00 = Precio de Lista)
+
+### Fórmulas
+```javascript
+// Costo del distribuidor
+costPrice = listPrice * 0.50
+
+// Precio de venta con margen X%
+salePrice = costPrice * (1 + marginPercent / 100)
+
+// Margen en porcentaje dado un precio de venta
+marginPercent = ((salePrice / costPrice) - 1) * 100
+
+// Validación de margen
+if (marginPercent < 10 || marginPercent > 100) {
+  // Error: margen fuera de rango permitido
+}
+```
+
+### Ejemplo Práctico
+- Producto A921: Precio Lista = $934.60 USD
+- Costo Distribuidor = $934.60 × 0.50 = **$467.30 USD**
+- Con margen 30%: Precio Venta = $467.30 × 1.30 = **$607.49 USD**
+- Con margen 100%: Precio Venta = $467.30 × 2.00 = **$934.60 USD** (igual a lista)
+
+---
+
+## Funcionalidades por Pantalla
+
+### 1. Página de Login (`/login`)
+- Campo de email
+- Botón "Enviar enlace de acceso"
+- Al enviar, crear magic link y enviar email
+- Mensaje: "Revisa tu correo para acceder"
+
+### 2. Dashboard Principal (`/dashboard`)
+- Saludo: "Bienvenido, [Nombre Distribuidor]"
+- Tarjetas con estadísticas:
+  - Cotizaciones este mes
+  - Cotizaciones pendientes
+  - Órdenes de compra pendientes
+  - Clientes registrados
+- Accesos rápidos a:
+  - Nueva Cotización
+  - Nueva Orden de Compra
+  - Ver Clientes
+
+### 3. Catálogo de Productos (`/productos`)
+- Tabla con todos los productos
+- Columnas: Código, Descripción, Categoría, Diámetro, Precio Lista, Tu Costo
+- Filtros por:
+  - Categoría (dropdown)
+  - Diámetro nominal (dropdown)
+  - Búsqueda por código o descripción
+- Ordenar por cualquier columna
+
+### 4. Nueva Cotización (`/cotizaciones/nueva`)
+**Paso 1: Seleccionar o crear cliente**
+- Buscar cliente existente
+- O crear cliente nuevo (nombre, email, teléfono, empresa)
+- O cotización sin guardar cliente
+
+**Paso 2: Agregar productos**
+- Buscador de productos (por código o descripción)
+- Al seleccionar producto mostrar:
+  - Precio de lista
+  - Tu costo (50%)
+  - Campo para ingresar precio de venta o margen %
+  - Validación visual si margen está fuera de 10-100%
+- Campo de cantidad
+- Botón "Agregar a cotización"
+
+**Paso 3: Resumen**
+- Lista de productos agregados con opción de editar/eliminar
+- Subtotal
+- Campo de descuento adicional (% u opcional monto fijo)
+- Total final
+- Campo de notas/observaciones
+- Vigencia: mostrar fecha (hoy + 30 días)
+
+**Paso 4: Generar**
+- Botón "Guardar borrador"
+- Botón "Generar PDF"
+- Opción de enviar por email al cliente
+
+### 5. Lista de Cotizaciones (`/cotizaciones`)
+- Tabla con: Número, Cliente, Fecha, Total, Estado, Acciones
+- Filtros por estado y fecha
+- Acciones: Ver, Editar, Duplicar, Descargar PDF
+
+### 6. Nueva Orden de Compra (`/ordenes/nueva`)
+- Similar a cotización pero más simple
+- Productos se agregan al costo (50% de lista)
+- Sin campo de margen
+- Al finalizar:
+  - Genera PDF de orden
+  - Envía email automático a AIRpipe (orders@airpipeusa.com)
+
+### 7. Gestión de Clientes (`/clientes`)
+- Lista de clientes del distribuidor
+- CRUD completo
+- Ver historial de cotizaciones por cliente
+
+### 8. Mi Perfil (`/perfil`)
+- Editar datos del distribuidor
+- Cambiar logo (opcional)
+- Ver información de contacto de AIRpipe
+
+---
+
+## Diseño del PDF de Cotización
+
+### Encabezado
+- Logo AIRpipe (esquina superior izquierda)
+- Título: "COTIZACIÓN"
+- Número de cotización: COT-2026-XXXXX
+- Fecha de emisión
+- Válido hasta: [fecha + 30 días]
+
+### Información del Distribuidor
+- Nombre de la empresa
+- Contacto
+- Teléfono
+- Email
+
+### Información del Cliente
+- Empresa/Nombre
+- Contacto
+- Email
+- Teléfono
+
+### Tabla de Productos
+| Código | Descripción | Cantidad | Precio Unit. | Total |
+|--------|-------------|----------|--------------|-------|
+| A921   | 200mm to 150mm... | 5 | $607.49 | $3,037.45 |
+
+### Totales
+- Subtotal: $X,XXX.XX USD
+- Descuento (X%): -$XXX.XX USD
+- **TOTAL: $X,XXX.XX USD**
+
+### Pie de página
+- Notas/Observaciones
+- "Cotización válida por 30 días"
+- "Precios en USD. Sujetos a cambio sin previo aviso."
+- Contacto de AIRpipe: www.airpipe.com.mx | www.airpipeusa.com
+
+---
+
+## Datos Iniciales (Seed)
+
+Cargar los 250+ productos del catálogo AIRpipe. Aquí están los primeros productos como ejemplo del formato:
+
+```javascript
+const products = [
+  { item_code: "A921", description: "200 mm to 150 mm (8\" to 6\") Reducing Connector", category: "Connectors", nominal_diameter_inches: "8\"", nominal_diameter_mm: 200, list_price_usd: 934.60 },
+  { item_code: "A912", description: "200 mm to 150 mm (8\" to 6\") Reducing Lateral Tee", category: "Connectors", nominal_diameter_inches: "8\"", nominal_diameter_mm: 200, list_price_usd: 1578.44 },
+  { item_code: "A907", description: "200 mm to 150 mm (8\" to 6\") Reducing Tee", category: "Connectors", nominal_diameter_inches: "8\"", nominal_diameter_mm: 200, list_price_usd: 1495.37 },
+  { item_code: "A000", description: "200 mm (8\") Pipe (L=19'): Blue Aluminum", category: "Rigid Aluminum Pipe", nominal_diameter_inches: "8\"", nominal_diameter_mm: 200, list_price_usd: 1796.42 },
+  // ... continuar con todos los productos del PDF
+];
+```
+
+**IMPORTANTE**: Incluir TODOS los productos del catálogo proporcionado (aproximadamente 250 items).
+
+---
+
+## Configuración de Email
+
+### Magic Link Email
+```
+Asunto: Tu acceso a AIRpipe Cotizador
+
+Hola,
+
+Haz clic en el siguiente enlace para acceder a tu cuenta:
+[ENLACE]
+
+Este enlace expira en 15 minutos.
+
+Si no solicitaste este acceso, ignora este correo.
+
+Saludos,
+AIRpipe
+```
+
+### Email de Orden de Compra (a AIRpipe)
+```
+Asunto: Nueva Orden de Compra - [Número de Orden] - [Nombre Distribuidor]
+
+Se ha recibido una nueva orden de compra:
+
+Distribuidor: [Nombre]
+Email: [Email]
+Teléfono: [Teléfono]
+
+Número de Orden: PO-2026-XXXXX
+Fecha: [Fecha]
+Total: $X,XXX.XX USD
+
+[Adjuntar PDF de la orden]
+
+Ver detalles en el sistema.
+```
+
+---
+
+## Validaciones Importantes
+
+1. **Email único** para distribuidores
+2. **Margen entre 10% y 100%** - mostrar error visual si está fuera de rango
+3. **Cantidad mínima**: 1 unidad por producto
+4. **Cotización debe tener al menos 1 producto**
+5. **Magic link expira en 15 minutos**
+6. **Sesión expira en 7 días**
+
+---
+
+## Variables de Entorno Necesarias
+
+```env
+DATABASE_URL=postgresql://...
+RESEND_API_KEY=re_xxxxx
+APP_URL=https://tu-app.replit.app
+AIRPIPE_ORDER_EMAIL=orders@airpipeusa.com
+JWT_SECRET=tu-secreto-seguro
+```
+
+---
+
+## Estructura de Carpetas Sugerida
+
+```
+/src
+  /components
+    /ui (botones, inputs, modals)
+    /layout (header, sidebar, footer)
+    /products (tabla, buscador, card)
+    /quotes (form, table, pdf-preview)
+    /orders (form, table)
+  /pages
+    /api (endpoints)
+    /auth (login, verify)
+    /dashboard
+    /products
+    /quotes
+    /orders
+    /customers
+    /profile
+  /lib
+    /db (prisma client)
+    /auth (magic link logic)
+    /email (templates)
+    /pdf (generator)
+    /utils (formatters, validators)
+  /prisma
+    schema.prisma
+    seed.ts
+```
+
+---
+
+## Instrucciones para Replit Agent
+
+1. **Primero**: Configura la base de datos PostgreSQL y crea el schema con Prisma
+2. **Segundo**: Crea el seed con TODOS los productos del catálogo
+3. **Tercero**: Implementa el sistema de autenticación con magic links
+4. **Cuarto**: Construye el CRUD de clientes
+5. **Quinto**: Implementa el flujo de cotizaciones con la lógica de precios
+6. **Sexto**: Implementa el generador de PDF
+7. **Séptimo**: Implementa las órdenes de compra con envío de email
+8. **Octavo**: Prueba todos los flujos end-to-end
+
+---
+
+## Notas Adicionales
+
+- La aplicación debe ser **100% en español**
+- Usar formato de moneda USD con símbolo $ y 2 decimales
+- El diseño debe ser limpio y profesional
+- Priorizar la experiencia móvil (distribuidores usan tablets/celulares)
+- Incluir estados de carga y mensajes de error claros

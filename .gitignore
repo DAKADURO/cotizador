@@ -1,0 +1,10 @@
+node_modules
+dist
+.DS_Store
+server/public
+public/logos
+public/campaigns
+vite.config.ts.*
+*.tar.gz
+backups/
+.github/workflows/

@@ -1,0 +1,508 @@
+# 🔧 PROMPT DE CORRECCIÓN V2 - AIRpipe B2B
+
+## ESTADO ACTUAL
+
+**Mejorado:**
+- ✅ 65 productos cargados
+- ✅ Categoría AIRpipe creada
+- ✅ API /api/categories funciona
+- ✅ Enlace en menú agregado
+
+**Faltante:**
+- ❌ API Key de OpenAI inválida ("_DUMMY_API_KEY_")
+- ❌ Componente CategoryManager no existe (página en blanco)
+- ❌ Pestañas Pre-Cotización y Chat IA vacías
+- ❌ API pre-quote con formato incorrecto
+
+---
+
+## 🔴 CORRECCIÓN 1: API KEY DE OPENAI (CRÍTICO)
+
+En las **variables de entorno de Replit**, configurar:
+
+```
+OPENAI_API_KEY=sk-proj-XXXXXXXX  (tu API key real)
+```
+
+O si usan el formato de Replit:
+```
+AI_INTEGRATIONS_OPENAI_API_KEY=sk-proj-XXXXXXXX
+```
+
+**IMPORTANTE**: Eliminar cualquier valor "_DUMMY_API_KEY_" que esté configurado.
+
+En el código, verificar que se use correctamente:
+```typescript
+const OPENAI_API_KEY = process.env.AI_INTEGRATIONS_OPENAI_API_KEY
+  || process.env.OPENAI_API_KEY;
+
+if (!OPENAI_API_KEY || OPENAI_API_KEY.includes('DUMMY')) {
+  console.error('[OPENAI] ⚠️ API Key no configurada o inválida');
+}
+```
+
+---
+
+## 🔴 CORRECCIÓN 2: COMPONENTE CATEGORYMANAGER
+
+La página `/admin/categorias` está en blanco. Crear `client/src/components/admin/CategoryManager.tsx`:
+
+```tsx
+// client/src/components/admin/CategoryManager.tsx
+import React, { useState, useEffect } from 'react';
+
+interface Category {
+  id: string;
+  name: string;
+  slug: string;
+  description?: string;
+  customFields: any[];
+  productCount?: number;
+}
+
+export default function CategoryManager() {
+  const [categories, setCategories] = useState<Category[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    fetchCategories();
+  }, []);
+
+  const fetchCategories = async () => {
+    try {
+      const res = await fetch('/api/categories/all');
+      const data = await res.json();
+      if (data.success) {
+        setCategories(data.categories);
+      }
+    } catch (error) {
+      console.error('Error:', error);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const downloadTemplate = (categoryId: string) => {
+    window.open(`/api/categories/${categoryId}/template`, '_blank');
+  };
+
+  if (loading) {
+    return (
+      <div className="p-8 flex items-center justify-center">
+        <div className="text-gray-500">Cargando categorías...</div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="p-6 max-w-6xl mx-auto">
+      <div className="mb-6">
+        <h1 className="text-2xl font-bold">Gestión de Categorías</h1>
+        <p className="text-gray-600">Administra categorías y productos del sistema</p>
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+        {categories.map((category) => (
+          <div
+            key={category.id}
+            className="bg-white rounded-lg shadow p-6 border hover:shadow-lg transition-shadow"
+          >
+            <div className="flex items-start justify-between mb-4">
+              <div>
+                <h3 className="font-semibold text-lg">{category.name}</h3>
+                <p className="text-sm text-gray-500">{category.slug}</p>
+              </div>
+              <span className="px-2 py-1 bg-blue-100 text-blue-800 text-xs rounded">
+                {category.productCount || 0} productos
+              </span>
+            </div>
+
+            {category.description && (
+              <p className="text-sm text-gray-600 mb-4">{category.description}</p>
+            )}
+
+            <div className="text-xs text-gray-500 mb-4">
+              {category.customFields?.length || 0} campos personalizados
+            </div>
+
+            <div className="flex gap-2">
+              <button
+                onClick={() => downloadTemplate(category.id)}
+                className="flex-1 px-3 py-2 bg-gray-100 hover:bg-gray-200 rounded text-sm"
+              >
+                📥 Descargar Plantilla
+              </button>
+              <button className="px-3 py-2 bg-gray-100 hover:bg-gray-200 rounded text-sm">
+                ✏️ Editar
+              </button>
+            </div>
+          </div>
+        ))}
+      </div>
+
+      {categories.length === 0 && (
+        <div className="text-center py-12 text-gray-500">
+          No hay categorías configuradas
+        </div>
+      )}
+    </div>
+  );
+}
+```
+
+**Registrar la ruta** en el router de React:
+```tsx
+import CategoryManager from './components/admin/CategoryManager';
+
+// En las rutas:
+<Route path="/admin/categorias" element={<CategoryManager />} />
+```
+
+---
+
+## 🔴 CORRECCIÓN 3: PESTAÑA PRE-COTIZACIÓN
+
+El panel de Pre-Cotización está vacío. Agregar contenido funcional:
+
+```tsx
+// Componente para la pestaña Pre-Cotización
+function PreCotizacionContent() {
+  const [dn, setDn] = useState(50);
+  const [length, setLength] = useState(100);
+  const [result, setResult] = useState<any>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+
+  const calculate = async () => {
+    setLoading(true);
+    setError('');
+    try {
+      const res = await fetch('/api/pre-quote/calculate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          dn: Number(dn),
+          length: Number(length),
+          systemType: 'linear'
+        })
+      });
+      const data = await res.json();
+      if (data.success) {
+        setResult(data.preQuote);
+      } else {
+        setError(data.error || 'Error al calcular');
+      }
+    } catch (e) {
+      setError('Error de conexión');
+    }
+    setLoading(false);
+  };
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h3 className="text-lg font-semibold mb-2">Generador de Pre-Cotización</h3>
+        <p className="text-sm text-gray-600">
+          Genera una lista de materiales estimada basada en el diámetro y longitud del sistema
+        </p>
+      </div>
+
+      <div className="grid grid-cols-2 gap-4">
+        <div>
+          <label className="block text-sm font-medium mb-1">Diámetro (DN)</label>
+          <select
+            value={dn}
+            onChange={e => setDn(Number(e.target.value))}
+            className="w-full p-2 border rounded"
+          >
+            <option value={20}>DN20 (3/4")</option>
+            <option value={25}>DN25 (1")</option>
+            <option value={40}>DN40 (1-1/2")</option>
+            <option value={50}>DN50 (2")</option>
+            <option value={63}>DN63 (2-1/2")</option>
+            <option value={80}>DN80 (3")</option>
+            <option value={100}>DN100 (4")</option>
+          </select>
+        </div>
+        <div>
+          <label className="block text-sm font-medium mb-1">Longitud (metros)</label>
+          <input
+            type="number"
+            value={length}
+            onChange={e => setLength(Number(e.target.value))}
+            min="1"
+            className="w-full p-2 border rounded"
+          />
+        </div>
+      </div>
+
+      <button
+        onClick={calculate}
+        disabled={loading}
+        className="w-full py-2 bg-blue-600 text-white rounded hover:bg-blue-700 disabled:opacity-50"
+      >
+        {loading ? 'Calculando...' : 'Generar Pre-Cotización'}
+      </button>
+
+      {error && (
+        <div className="p-3 bg-red-100 text-red-700 rounded">
+          {error}
+        </div>
+      )}
+
+      {result && (
+        <div className="mt-6 border rounded-lg overflow-hidden">
+          <div className="bg-gray-50 p-4 border-b">
+            <h4 className="font-semibold">Lista de Materiales - DN{result.dn}</h4>
+            <p className="text-sm text-gray-600">{result.length}m de sistema</p>
+          </div>
+
+          <table className="w-full text-sm">
+            <thead className="bg-gray-50">
+              <tr>
+                <th className="p-2 text-left">Código</th>
+                <th className="p-2 text-left">Descripción</th>
+                <th className="p-2 text-right">Cant.</th>
+                <th className="p-2 text-right">P.Unit</th>
+                <th className="p-2 text-right">Total</th>
+              </tr>
+            </thead>
+            <tbody>
+              {result.materials?.map((m: any, i: number) => (
+                <tr key={i} className="border-t">
+                  <td className="p-2 font-mono text-xs">{m.codigo}</td>
+                  <td className="p-2">{m.descripcion}</td>
+                  <td className="p-2 text-right">{m.cantidad}</td>
+                  <td className="p-2 text-right">${m.precioUnitario?.toFixed(2)}</td>
+                  <td className="p-2 text-right font-medium">${m.total?.toFixed(2)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+
+          <div className="bg-gray-50 p-4 border-t text-right">
+            <div>Subtotal: ${result.subtotal?.toFixed(2)}</div>
+            <div>IVA (16%): ${result.iva?.toFixed(2)}</div>
+            <div className="text-lg font-bold">Total: ${result.total?.toFixed(2)}</div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+```
+
+---
+
+## 🔴 CORRECCIÓN 4: PESTAÑA CHAT IA
+
+El panel de Chat IA está vacío. Agregar contenido funcional:
+
+```tsx
+// Componente para la pestaña Chat IA
+function ChatIAContent() {
+  const [message, setMessage] = useState('');
+  const [messages, setMessages] = useState<Array<{role: string, content: string, sources?: any[]}>>([]);
+  const [loading, setLoading] = useState(false);
+
+  const sendMessage = async () => {
+    if (!message.trim() || loading) return;
+
+    const userMessage = message.trim();
+    setMessage('');
+    setMessages(prev => [...prev, { role: 'user', content: userMessage }]);
+    setLoading(true);
+
+    try {
+      const res = await fetch('/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: userMessage })
+      });
+      const data = await res.json();
+
+      if (data.success) {
+        setMessages(prev => [...prev, {
+          role: 'assistant',
+          content: data.response,
+          sources: data.sources
+        }]);
+      } else {
+        setMessages(prev => [...prev, {
+          role: 'assistant',
+          content: `Error: ${data.error}`
+        }]);
+      }
+    } catch (e) {
+      setMessages(prev => [...prev, {
+        role: 'assistant',
+        content: 'Error de conexión con el servidor'
+      }]);
+    }
+
+    setLoading(false);
+  };
+
+  return (
+    <div className="flex flex-col h-[500px]">
+      <div className="mb-4">
+        <h3 className="text-lg font-semibold">Chat IA - Asistente AIRpipe</h3>
+        <p className="text-sm text-gray-600">
+          Pregunta sobre productos, especificaciones técnicas o solicita ayuda con cálculos
+        </p>
+      </div>
+
+      <div className="flex-1 overflow-y-auto space-y-4 mb-4 p-4 bg-gray-50 rounded-lg">
+        {messages.length === 0 && (
+          <div className="text-center text-gray-500 py-8">
+            <p>¡Hola! Soy tu asistente AIRpipe.</p>
+            <p className="text-sm mt-2">Pregúntame sobre:</p>
+            <ul className="text-sm mt-2 space-y-1">
+              <li>• Especificaciones de tuberías DN20 a DN200</li>
+              <li>• Selección de diámetro para tu proyecto</li>
+              <li>• Conexiones y accesorios disponibles</li>
+              <li>• Precios y disponibilidad</li>
+            </ul>
+          </div>
+        )}
+
+        {messages.map((msg, i) => (
+          <div
+            key={i}
+            className={`p-3 rounded-lg max-w-[80%] ${
+              msg.role === 'user'
+                ? 'bg-blue-600 text-white ml-auto'
+                : 'bg-white border'
+            }`}
+          >
+            <p className="whitespace-pre-wrap">{msg.content}</p>
+            {msg.sources && msg.sources.length > 0 && (
+              <div className="mt-2 pt-2 border-t text-xs text-gray-500">
+                Fuentes: {msg.sources.map(s => s.codigo).join(', ')}
+              </div>
+            )}
+          </div>
+        ))}
+
+        {loading && (
+          <div className="bg-white border p-3 rounded-lg max-w-[80%]">
+            <div className="flex items-center gap-2 text-gray-500">
+              <div className="animate-pulse">●</div>
+              Pensando...
+            </div>
+          </div>
+        )}
+      </div>
+
+      <div className="flex gap-2">
+        <input
+          type="text"
+          value={message}
+          onChange={e => setMessage(e.target.value)}
+          onKeyPress={e => e.key === 'Enter' && sendMessage()}
+          placeholder="Escribe tu pregunta sobre AIRpipe..."
+          className="flex-1 p-3 border rounded-lg"
+          disabled={loading}
+        />
+        <button
+          onClick={sendMessage}
+          disabled={loading || !message.trim()}
+          className="px-6 py-3 bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:opacity-50"
+        >
+          Enviar
+        </button>
+      </div>
+    </div>
+  );
+}
+```
+
+---
+
+## 🔴 CORRECCIÓN 5: API PRE-QUOTE
+
+La API actual espera `items` pero debería aceptar `dn` y `length`. Verificar y corregir:
+
+```typescript
+// server/routes/pre-quote.ts
+
+router.post('/calculate', async (req, res) => {
+  try {
+    const { dn, length, systemType, items } = req.body;
+
+    // Soportar ambos formatos: items array o dn+length
+    if (items && Array.isArray(items)) {
+      // Formato antiguo con items
+      // ... lógica existente
+    } else if (dn && length) {
+      // Formato nuevo con dn y length
+      const tubeLength = 5.8;
+      const tubeCount = Math.ceil(length / tubeLength);
+
+      // Buscar productos del DN especificado
+      const products = await db.query(`
+        SELECT codigo, descripcion, subcategoria, precio_lista
+        FROM products WHERE dn = $1
+      `, [dn]);
+
+      // ... generar lista de materiales
+    } else {
+      return res.status(400).json({
+        success: false,
+        error: 'Se requiere dn y length, o items array'
+      });
+    }
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+```
+
+---
+
+## ✅ VERIFICACIÓN POST-CORRECCIÓN
+
+### 1. API Key de OpenAI
+```bash
+curl -X POST https://airpipe.replit.app/api/chat \
+  -H "Content-Type: application/json" \
+  -d '{"message":"hola"}'
+# Debe responder SIN error de API Key
+```
+
+### 2. Gestión de Categorías
+- Navegar a /admin/categorias
+- Debe mostrar card de "Tubería AIRpipe" con 65 productos
+- Botón "Descargar Plantilla" debe funcionar
+
+### 3. Pre-Cotización
+- Ir a Asistente de Campo > Pre-Cotización
+- Debe mostrar formulario con DN y Longitud
+- Al calcular, debe generar lista de materiales
+
+### 4. Chat IA
+- Ir a Asistente de Campo > Chat IA
+- Debe mostrar interfaz de chat
+- Al preguntar "info de DN50", debe responder con datos
+
+---
+
+## 📁 RESUMEN DE CAMBIOS
+
+```
+✏️ MODIFICAR:
+- Variables de entorno: Agregar OPENAI_API_KEY real
+- server/routes/pre-quote.ts: Soportar formato dn+length
+
+📄 CREAR:
+- client/src/components/admin/CategoryManager.tsx
+- Contenido para pestaña Pre-Cotización
+- Contenido para pestaña Chat IA
+
+🔗 REGISTRAR:
+- Ruta /admin/categorias → CategoryManager
+```
+
+---
+
+*Prompt de corrección V2 - Generado post-testing*
